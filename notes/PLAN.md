@@ -116,6 +116,9 @@ separate from the OFT/TORAX venv, so it never imports JAX or OFT. Reading goes t
 imas-python: it already handles ragged arrays and DD version conversion, and it supplies units
 and documentation for every node.
 
+> **Status 2026-10-09:** M0–M4 done; see LOG.md. The reader uses netCDF4 directly (not imas-python),
+> and the browser payload is lazy (see LOG.md). Next: the separate run-setup GUI project (`toktox_studio`).
+
 ## Layout
 
 ```

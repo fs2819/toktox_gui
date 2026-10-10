@@ -30,3 +30,33 @@ Rough edges to fix in the real build:
   slider.
 - Traces can be clicked but not drag-scrubbed.
 - Contours stop at the limiter box (a data limitation; see OFT_CHANGES item 10).
+
+## 2026-10-09: viewer built (M0–M4)
+The viewer is built in this repo. The main sample is `v3a_baseline_super.nc` (391 slices,
+127 MB; kept out of git).
+
+**Changes from PLAN.md**
+- The reader uses netCDF4 directly rather than imas-python. It takes 0.8 s for the 127 MB file,
+  and the file's own unit attributes are enough.
+- The browser gets the run's geometry and a 16-bit ψ_N map when the file opens. Profiles go
+  only for the selected quantities, and the j_φ/|B_pol| maps only when a fill is chosen. A
+  400-slice run would otherwise send ~40 MB.
+- The time cursor on trace plots is an HTML overlay positioned from the axis scale, so a step
+  never redraws the many-row figures.
+
+**Measured in headless Chrome, v3a_baseline_super**
+- First render takes 2.6 s.
+- One step takes 42 ms median.
+- No console errors across all tabs, compare mode, the older-schema ARC file, or a bad path.
+- The native window was smoke-tested: it loads and serves callbacks.
+
+**Validation**
+- Reader values match the ARC v4c pulse_design movie frame: Ip, R_geo and B0 exactly, p_axis
+  to 0.1%. See tests/test_reader.py.
+- OFT_CHANGES.md gained items 11–14: alpha power stored as fusion power, older files without
+  turns, the shape-parameter definition mismatch, and coil limits that are not design limits.
+
+**Still open**
+- Drag-scrub is shift+hover rather than a true drag.
+- Light theme only.
+- The slider steps by slice; time-based navigation is through the traces.

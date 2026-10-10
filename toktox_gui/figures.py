@@ -124,7 +124,7 @@ def traces_figure(run, keys, i, ref=None, cursor=True):
             ref_entry = ref["traces"][key]
             ref_styles = series_styles([s["name"] for s in ref_entry["series"]])
             for s, style in zip(ref_entry["series"], ref_styles):
-                fig.add_trace(go.Scatter(x=s["t"], y=s["y"], name=f"{s['name']} (ref)", legend=legend,
+                fig.add_trace(go.Scatter(x=s["t"], y=s["y"], name=f"{s['name']} (ref)", showlegend=False,
                                          mode="lines", opacity=REF_OPACITY,
                                          line=dict(color=style["color"], dash=style["dash"], width=1.2),
                                          hovertemplate=f"{s['name']} (ref): %{{y:.4g}}<extra></extra>"),
@@ -134,8 +134,16 @@ def traces_figure(run, keys, i, ref=None, cursor=True):
         t = run["t"][i]
         fig.add_shape(type="line", xref="x", yref="paper", x0=t, x1=t, y0=0, y1=1,
                       line=dict(color=INK, width=1, dash="dot"))
+    if ref is not None:
+        add_ref_note(fig, ref)
     fig.update_layout(hovermode="x", uirevision="traces")
     return fig
+
+
+def add_ref_note(fig, ref):
+    """Name the comparison run once, in the bottom-right corner, instead of in every legend."""
+    fig.add_annotation(text=f"faded: {ref['name']}", xref="paper", yref="paper", x=1.0, y=0.0, xanchor="left",
+                       yanchor="top", showarrow=False, font=dict(size=10, color=MUTED), xshift=6, yshift=-18)
 
 
 def profile_x(psiN, x_coord):
@@ -188,12 +196,15 @@ def profiles_figure(run, keys, i, x_coord="psiN", n_points=None, ref=None, i_ref
                 name = s["name"] if source == "run" else f"{s['name']} (ref)"
                 fig.add_trace(go.Scatter(x=profile_x(s["psiN"][cut], x_coord), y=s["y"][idx, cut], name=name,
                                          meta=[key, k, source], legend=legend, mode="lines", opacity=opacity,
+                                         showlegend=source == "run",
                                          line=dict(color=style["color"], dash=style["dash"],
                                                    width=1.8 if source == "run" else 1.2),
                                          hovertemplate=f"{name}: %{{y:.4g}}<extra></extra>"),
                               row=row, col=1)
         fig.update_yaxes(title_text=axis_title(entry), type="log" if entry["log"] else "linear",
                          range=profile_range(entry, ref_entry), row=row, col=1)
+    if ref is not None:
+        add_ref_note(fig, ref)
     fig.update_xaxes(range=[0, 1])
     fig.update_layout(hovermode="x", uirevision="profiles")
     return fig

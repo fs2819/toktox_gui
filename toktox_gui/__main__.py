@@ -30,8 +30,17 @@ def main():
         dash_app.run(port=args.port, debug=False)
         return
 
+    # A second window gets its own server: take a free port if the requested one is in use.
+    with socket.socket() as sock:
+        if sock.connect_ex(("127.0.0.1", args.port)) == 0:
+            with socket.socket() as free:
+                free.bind(("127.0.0.1", 0))
+                args.port = free.getsockname()[1]
+            url = f"http://127.0.0.1:{args.port}"
+
     import webview
-    window = webview.create_window("toktox", url, width=1680, height=1000, min_size=(1100, 700))
+    title = f"toktox: {Path(path).name}" if path else "toktox"
+    window = webview.create_window(title, url, width=1680, height=1000, min_size=(1100, 700))
     app_module.NATIVE["window"] = window
     dash_app = app_module.create_app(path)
     threading.Thread(target=dash_app.run, kwargs=dict(port=args.port, debug=False), daemon=True).start()
