@@ -39,3 +39,5 @@ Selections persist between sessions.
 | `tests/` | `pytest tests` checks the reader against four runs; `tests/ui_check.py` drives the app in headless Chrome |
 
 Notes, the plan, and the list of writer/OFT changes are in `notes/`.
+
+To configure and launch runs as well, see `../toktox_studio`, which embeds this viewer as its Results tab.
