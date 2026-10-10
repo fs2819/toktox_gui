@@ -224,13 +224,22 @@ def load_run(path):
                         loops.append((outline_r[k, e][ok], outline_z[k, e][ok]))
                 outlines.append(loops)
         coils = {"names": names, "unit": unit, "current": amps, "limit": limit, "outlines": outlines}
-        # One trace row per coil family (CS, PF, ...) and one per coil.
+        # One trace row per coil family (CS, PF, ...), split so a row holds at most 8 up/down
+        # pairs (8 distinguishable colours), and one row per coil.
         families = {}
         for k, name in enumerate(names):
-            families.setdefault(re.match(r"[A-Za-z]*", name).group(0) or name, []).append(k)
-        for fam, ks in families.items():
-            traces[f"coils:{fam}"] = {"label": f"{fam} coils", "unit": unit,
-                                      "series": [{"name": names[k], "t": t, "y": amps[k], "tm": True} for k in ks]}
+            family = re.match(r"[A-Za-z]*", name).group(0) or name
+            pair = re.sub(r"[UL]$", "", name)
+            families.setdefault(family, {}).setdefault(pair, []).append(k)
+        for family, pairs in families.items():
+            pair_names = list(pairs)
+            n_rows = -(-len(pair_names) // 8)
+            for row, chunk in enumerate(np.array_split(pair_names, n_rows)):
+                ks = [k for p in chunk for k in pairs[p]]
+                key = f"coils:{family}" if n_rows == 1 else f"coils:{family}:{row + 1}"
+                label = f"{family} coils" if n_rows == 1 else f"{family} coils {chunk[0]}–{chunk[-1]}"
+                traces[key] = {"label": label, "unit": unit,
+                               "series": [{"name": names[k], "t": t, "y": amps[k], "tm": True} for k in ks]}
         for k, name in enumerate(names):
             series = [{"name": name, "t": t, "y": amps[k], "tm": True}]
             if limit is not None:

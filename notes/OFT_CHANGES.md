@@ -67,3 +67,9 @@ None of these are made yet. They are for a new branch of `fs2819-OpenFUSIONToolk
     κ = 2.107, δ = 0.609, a = 1.239 m. The writer prefers `get_stats()` values (measured to the
     X-point), while pulse_design shows its traced-LCFS values. Pick one definition, or write
     both.
+
+14. **`pf_active.coil.current_limit_max` is not the design limit.** In v3a_baseline_super, CS1L's
+    limit works out to 12.2 MA-turns (10.6 kA/winding × 1150), but the coil carries up to 47.9
+    MA-turns. The writer takes `tmtx._coil_bounds` as it stands after `fly()`, which looks like
+    the rate-limited bound of the last solve. Write the user's static bounds instead, and the
+    per-solve bounds (the "tunnel") as their own time series.

@@ -1,0 +1,261 @@
+// Moving through time, in the browser. The whole run is already in the "run-data" store
+// (app.py:browser_payload), so a new slice only re-slices arrays that are in memory; Python is
+// asked for nothing. Figures arrive from Python as "bases" and every time-dependent trace in
+// them carries a `meta` tag naming what it shows.
+
+const DECODED = new Map();  // payload uid -> decoded Float32Arrays, a few kept
+const NOW = {i: 0, nt: 1, t: [0]};  // last slice drawn, for the keyboard and shift-hover handlers
+
+function f32(s) {
+    const bin = atob(s);
+    const bytes = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+    return new Float32Array(bytes.buffer);
+}
+
+function cached(uid, build) {
+    // Decode each payload once, not once per frame; keep the few most recent.
+    if (!DECODED.has(uid)) {
+        if (DECODED.size >= 6) DECODED.delete(DECODED.keys().next().value);
+        DECODED.set(uid, build());
+    }
+    return DECODED.get(uid);
+}
+
+function decodeRun(p) {
+    return cached(p.uid, () => {
+        const d = {lcfs_r: f32(p.lcfs_r), lcfs_z: f32(p.lcfs_z), points: {}};
+        if (p.maps) {
+            // 16-bit psi_N steps back to float (app.py:browser_payload); 65535 marks NaN.
+            const bin = atob(p.maps.psiN);
+            const u8 = new Uint8Array(bin.length);
+            for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+            const q = new Uint16Array(u8.buffer);
+            const scale = (p.maps.hi - p.maps.lo) / 65534;
+            d.psiN = Float32Array.from(q, v => (v === 65535 ? NaN : p.maps.lo + v * scale));
+        }
+        for (const [meta, pts] of Object.entries(p.points)) d.points[meta] = {r: f32(pts.r), z: f32(pts.z)};
+        if (p.coils) d.current = f32(p.coils.current);
+        return d;
+    });
+}
+
+function decodeProfiles(p) {
+    return cached(p.uid, () => {
+        const d = {run: {}, ref: {}};
+        for (const source of ["run", "ref"]) {
+            for (const [key, series] of Object.entries(p[source])) d[source][key] = series.map(s => ({n: s.n, y: f32(s.y)}));
+        }
+        return d;
+    });
+}
+
+function nearest(times, t) {
+    let best = 0;
+    for (let k = 1; k < times.length; k++) if (Math.abs(times[k] - t) < Math.abs(times[best] - t)) best = k;
+    return best;
+}
+
+function coilColor(v, clim) {
+    // Same blue <-> grey <-> red map as figures.py:coil_color.
+    if (!Number.isFinite(v)) return "rgb(200,200,200)";
+    const a = Math.min(1, Math.abs(v) / clim);
+    const end = v < 0 ? [28, 92, 171] : [194, 59, 58];
+    const c = [240, 239, 236].map((m, k) => Math.round(m + a * (end[k] - m)));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
+function rows(flat, i, nR, nZ, zeroAsGap) {
+    // One [Z][R] map out of the flat [t, Z, R] array.
+    const base = i * nR * nZ;
+    return Array.from({length: nZ}, (_, r) => {
+        const row = flat.subarray(base + r * nR, base + (r + 1) * nR);
+        return zeroAsGap ? Array.from(row, v => (v === 0 ? NaN : v)) : row;
+    });
+}
+
+function slice(arr, i, n) {
+    return arr.subarray(i * n, (i + 1) * n);
+}
+
+const CURSOR_T = {};  // graph id -> time the cursor marks
+
+function placeCursor(id) {
+    // The time cursor is a thin HTML line over the plot, placed from the x axis' own scale.
+    // Moving it touches no Plotly state, so scrubbing never redraws a many-row figure.
+    const gd = document.querySelector(`#${id} .js-plotly-plot`);
+    if (!gd || !gd._fullLayout || !gd._fullLayout.xaxis || CURSOR_T[id] === undefined) return;
+    let line = gd.parentElement.querySelector(":scope > .tt-cursor");
+    if (!line) {
+        line = document.createElement("div");
+        line.className = "tt-cursor";
+        gd.parentElement.appendChild(line);
+    }
+    const xa = gd._fullLayout.xaxis, size = gd._fullLayout._size;
+    const x = xa.l2p(CURSOR_T[id]);
+    line.style.display = x >= 0 && x <= xa._length ? "block" : "none";
+    line.style.left = `${gd.offsetLeft + xa._offset + x}px`;
+    line.style.top = `${gd.offsetTop + size.t}px`;
+    line.style.height = `${size.h}px`;
+    if (!gd._ttCursorHooked && gd.on) {  // keep it in place through zoom, pan and resize
+        gd._ttCursorHooked = true;
+        gd.on("plotly_afterplot", () => placeCursor(id));
+        gd.on("plotly_relayout", () => placeCursor(id));
+    }
+}
+
+function moveCursor(id, fig, t, drawn) {
+    // Returns the figure to draw (only when the base changed) and moves the overlay cursor.
+    CURSOR_T[id] = t;
+    placeCursor(id);
+    if (!fig || drawn[id] === fig) return window.dash_clientside.no_update;
+    drawn[id] = fig;
+    return fig;
+}
+
+const DRAWN = {};  // graph id -> base figure it shows
+
+function fmt(v, digits) {
+    return Number.isFinite(v) ? v.toFixed(digits) : "—";
+}
+
+function hook(id) {
+    // Shift + hover on a time-trace plot scrubs; done once per plot.
+    const gd = document.querySelector(`#${id} .js-plotly-plot`);
+    if (!gd || gd._ttHooked || !gd.on) return;
+    gd._ttHooked = true;
+    gd.on("plotly_hover", ev => {
+        if (!ev.event || !ev.event.shiftKey || !ev.points.length) return;
+        const k = nearest(NOW.t, ev.points[0].x);
+        if (k !== NOW.i) window.dash_clientside.set_props("tidx", {value: k});
+    });
+}
+
+document.addEventListener("keydown", ev => {
+    const tag = (ev.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || ev.metaKey || ev.ctrlKey) return;
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    const k = Math.min(NOW.nt - 1, Math.max(0, NOW.i + (ev.key === "ArrowRight" ? 1 : -1)));
+    window.dash_clientside.set_props("tidx", {value: k});
+    ev.preventDefault();
+});
+
+window.dash_clientside = Object.assign({}, window.dash_clientside, {
+    toktox: {
+        scrub: function (i, tab, layers, fill, run, ref, profData, fillData, eqBase, trBase, prBase, evoBase, lcfsBase, cbBase, ctBase) {
+            const nu = window.dash_clientside.no_update;
+            const out = [nu, nu, nu, nu, nu, nu, nu];
+            if (!run) return [...out, "Open a toktox IMAS .nc file to begin."];
+            i = Math.min(i || 0, run.nt - 1);
+            const t = run.t[i];
+            Object.assign(NOW, {i: i, nt: run.nt, t: run.t});
+            const d = decodeRun(run);
+            const dr = ref ? decodeRun(ref) : null;
+            const iRef = ref ? nearest(ref.t, t) : null;
+            const on = new Set(layers || []);
+            const nL = run.n_lcfs;
+
+            if (tab === "pulse" && eqBase) {
+                const m = run.maps;
+                const data = eqBase.data.map(tr => {
+                    const meta = tr.meta;
+                    if (meta === "psi") {
+                        // Blue lines on white; dark lines when a blue fill is underneath.
+                        const color = fill && fill !== "none" ? "rgba(11,11,11,0.55)" : "#5598e7";
+                        return {...tr, visible: on.has("contours"), z: rows(d.psiN, i, m.nR, m.nZ, false),
+                                line: {...tr.line, color: color}};
+                    }
+                    if (typeof meta === "string" && meta.startsWith("fill:")) {
+                        const name = meta.slice(5);
+                        if (fill !== name || !fillData || fillData.name !== name) return {...tr, visible: false};
+                        const map = cached(fillData.uid, () => f32(fillData.map));
+                        return {...tr, visible: true, z: rows(map, i, m.nR, m.nZ, name === "j_phi")};
+                    }
+                    if (meta === "wall") return {...tr, visible: on.has("wall")};
+                    if (meta === "ghost") return {...tr, visible: on.has("history"),
+                                                  x: d.lcfs_r.subarray(0, i * nL), y: d.lcfs_z.subarray(0, i * nL)};
+                    if (meta === "lcfs") return {...tr, visible: on.has("lcfs"), x: slice(d.lcfs_r, i, nL), y: slice(d.lcfs_z, i, nL)};
+                    if (meta === "ref_lcfs") {
+                        if (!ref) return {...tr, visible: false};
+                        return {...tr, visible: true, x: slice(dr.lcfs_r, iRef, ref.n_lcfs), y: slice(dr.lcfs_z, iRef, ref.n_lcfs)};
+                    }
+                    if (meta === "xpt" || meta === "xtg" || meta === "stg") {
+                        const n = run.points[meta].n;
+                        return {...tr, visible: on.has("xpoints"), x: slice(d.points[meta].r, i, n), y: slice(d.points[meta].z, i, n)};
+                    }
+                    if (meta === "axis") return {...tr, x: [run.axis_r[i]], y: [run.axis_z[i]]};
+                    if (meta === "coilbar") return {...tr, visible: on.has("coils")};
+                    if (typeof meta === "string" && meta.startsWith("coil")) {
+                        const k = Number(meta.slice(4));
+                        const v = d.current[k * run.nt + i];
+                        return {...tr, visible: on.has("coils"), fillcolor: coilColor(v, run.coils.clim),
+                                text: `${run.coils.names[k]}: ${fmt(v, 2)} ${run.coils.unit}`};
+                    }
+                    return tr;
+                });
+                const title = `t = ${t.toFixed(2)} s` + (run.failed[i] ? "  ·  G-S solve failed" : "") +
+                              (ref ? `   (ref at ${ref.t[iRef].toFixed(2)} s)` : "");
+                out[0] = {...eqBase, data: data, layout: {...eqBase.layout, title: {...eqBase.layout.title, text: title}}};
+                out[1] = moveCursor("traces", trBase, t, DRAWN);
+                if (prBase && profData) {
+                    const dp = decodeProfiles(profData);
+                    out[2] = {...prBase, data: prBase.data.map(tr => {
+                        const [key, k, source] = tr.meta;
+                        const s = (dp[source][key] || [])[k];
+                        if (!s) return tr;
+                        return {...tr, y: slice(s.y, source === "ref" ? iRef : i, s.n)};
+                    })};
+                }
+                hook("traces");
+            }
+            if (tab === "evolution") {
+                out[3] = moveCursor("evo-map", evoBase, t, DRAWN);
+                if (lcfsBase) {
+                    out[4] = {...lcfsBase, data: lcfsBase.data.map(tr =>
+                        tr.meta === "lcfs" ? {...tr, x: slice(d.lcfs_r, i, nL), y: slice(d.lcfs_z, i, nL)} : tr)};
+                }
+            }
+            if (tab === "coils") {
+                if (cbBase) {
+                    const v = run.coils.names.map((_, k) => d.current[k * run.nt + i]);
+                    out[5] = {...cbBase, data: cbBase.data.map(tr => tr.meta === "coilbars"
+                        ? {...tr, y: v, marker: {...tr.marker, color: v.map(c => coilColor(c, run.coils.clim))}} : tr)};
+                }
+                out[6] = moveCursor("coil-traces", ctBase, t, DRAWN);
+                hook("coil-traces");
+            }
+
+            const parts = [`t = ${t.toFixed(2)} s`, `slice ${i}/${run.nt - 1}`];
+            for (const s of run.status) parts.push(`${s.label} ${fmt(s.v[i], s.digits)}${s.unit ? " " + s.unit : ""}`);
+            let status = parts.join("   ");
+            if (run.failed[i]) status += "   ⚠ G-S SOLVE FAILED";
+            return [...out, status];
+        },
+
+        step: function (nTick, click, coilClick, evoClick, nPrev, nNext, i, run) {
+            if (!run) return window.dash_clientside.no_update;
+            const trig = (window.dash_clientside.callback_context.triggered[0] || {}).prop_id || "";
+            i = i || 0;
+            if (trig.endsWith(".clickData")) {
+                const c = trig.startsWith("traces") ? click : trig.startsWith("coil-traces") ? coilClick : evoClick;
+                if (!c || !c.points.length) return window.dash_clientside.no_update;
+                return nearest(run.t, c.points[0].x);
+            }
+            if (trig.startsWith("prev")) return Math.max(0, i - 1);
+            if (trig.startsWith("next")) return Math.min(run.nt - 1, i + 1);
+            if (trig.startsWith("tick")) return (i + 1) % run.nt;
+            return window.dash_clientside.no_update;
+        },
+
+        play: function (n, disabled) {
+            return [!disabled, disabled ? "❚❚ Pause" : "▶ Play"];
+        },
+
+        pages: function (tab) {
+            for (const id in DRAWN) delete DRAWN[id];  // plots on the newly shown page get redrawn whole
+            // Plots that were hidden need to measure their container again once shown.
+            setTimeout(() => window.dispatchEvent(new Event("resize")), 30);
+            return ["pulse", "evolution", "coils", "file"].map(p => (p === tab ? {} : {display: "none"}));
+        },
+    },
+});

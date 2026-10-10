@@ -7,3 +7,6 @@ build/
 dist/
 tests/_shots/
 .ipynb_checkpoints/
+
+# large sample run, kept out of git
+*.nc
