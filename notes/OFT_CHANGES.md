@@ -1,0 +1,69 @@
+# Changes deferred to OFT and the IMAS writer
+
+None of these are made yet. They are for a new branch of `fs2819-OpenFUSIONToolkit`. The writer
+`tmtx_to_imas.py` currently lives outside OFT, in
+`~/fsheehan_drive/02_areas/Columbia/02_Columbia_areas/TokaMaker_TORAX/tmtx_to_imas/`.
+
+1. **Move the writer into OFT and call it automatically.** Put it under `TokaMaker/` and call it
+   at the end of `fly()` (or in `run_tmtx_from_config`), so every run writes its `.nc`. Today
+   it is run by hand, and two of the three existing files use an older schema (no 2-D maps,
+   wall, or coil geometry).
+
+2. **Missing values are written as 0.** The writer applies `nan_to_num(nan=0.0)` in
+   `_put_profile`, `_fill_profiles_2d`, `_build_core_profiles`, `_put_summary`, and to the coil
+   currents. A failed G-S slice therefore reads as real data with Ip = 0 (trial_30, slice 95).
+   Leave the node unset (empty in IMAS terms) or write NaN. Until then the GUI infers failures.
+
+3. **Embed the run config and code versions.** Every IDS has
+   `code.name/version/commit/repository/parameters`, and the DD defines `parameters` as an XML
+   string. Store `tmtx_dict` and `torax_dict` there, with the OFT commit and TORAX version in
+   the other fields. The GUI needs this to show run settings and, in Phase 2, to re-run from a
+   file.
+
+4. **Put targets in `pulse_schedule`.** DD 4.1.1 has homes for them:
+   - Ip waveform: `flux_control.ip`
+   - LCFS isoflux targets: `position_control.boundary_outline`
+   - X-point and strike-point targets: `position_control.x_point`, `position_control.strike_point`
+   - Density reference: `density_control.n_e_line`
+
+   X-point targets currently go into `equilibrium.constraints.x_point.position_measured`, and the
+   LCFS targets are not written at all.
+
+5. **Put sources in `core_sources`.** ECRH, generic heating, NBI current, gas puff, pellets,
+   ohmic, and fusion alpha would each become a `source[]` with powers, profiles, and
+   `j_parallel`. pulse_design's "Sources" panel and the per-actuator current profiles need these.
+
+6. **Diagnostics with no DD home.** These are P_LH (Martin, Delabie), coupling errors and cost
+   per loop, the coil-bound tunnel, the flattop/phase mask, TM V_loop and resistance, and the
+   loop count. Options are a non-IMAS group (e.g. `/tmtx`) in the same `.nc`, after checking that
+   imas-python ignores it, or a sidecar file.
+
+7. **The volume averages are not volume-weighted.**
+   `core_profiles.global_quantities.t_e_volume_average` and `n_e_volume_average` are plain means
+   over the ψ_N grid. Weight them by dV/dψ or drop them.
+
+8. **`rho_tor_norm` is empty by design.** Many IMAS tools key on it. It could be filled from
+   toroidal flux (∫ q dψ), since `boundary.phi` is already computed.
+
+9. **2-D grid resolution.** At 65×65 the contours are coarse near the X-point. Consider allowing
+   129×129 for final runs, at roughly 4× the cost.
+
+10. **The 2-D grid covers only the limiter's bounding box** (R 3.4–5.8 m, Z ±4.1 m for
+    trial_30). pulse_design's movie frames draw flux contours out past the PF coils, which the
+    `.nc` can't reproduce. Consider making the extent configurable, e.g. the mesh bounding box.
+
+11. **`summary.fusion.power` holds the alpha power.** `_SUMMARY_MAP` maps TORAX
+    `P_alpha_total` to `fusion.power`, but the DD defines that as the total fusion power. In
+    trial_30 at 500 s, `fusion.power` = 185 MW, and Q = 18.15 = 5 × 185 / (50 + 0.98). Write
+    `5 × P_alpha` (or TORAX's `P_fusion`) there and keep alpha power for
+    `fusion.power_alpha`, if the DD has one.
+
+12. **Older files carry no coil turns.** Files written before the coil geometry was added store
+    only the current per winding, so A-turns (what pulse_design plots) can't be recovered. Fixed
+    in the current writer through `coil.element.turns_with_sign`.
+
+13. **Shape parameters differ from the ones pulse_design displays.** For the ARC v4c run at
+    t = 91.72 s, the movie frame shows κ = 2.061, δ = 0.618, a = 1.242 m, while the file has
+    κ = 2.107, δ = 0.609, a = 1.239 m. The writer prefers `get_stats()` values (measured to the
+    X-point), while pulse_design shows its traced-LCFS values. Pick one definition, or write
+    both.

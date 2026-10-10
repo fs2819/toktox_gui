@@ -1,0 +1,25 @@
+[project]
+name = "toktox-gui"
+version = "0.1.0"
+description = "Visualizer for TokaMaker+TORAX (toktox) runs saved as IMAS netCDF"
+requires-python = ">=3.12"
+dependencies = [
+    "dash>=4.4",
+    "plotly>=6",
+    "numpy",
+    "netCDF4",
+    "pywebview>=6",
+]
+
+[project.scripts]
+toktox-gui = "toktox_gui.__main__:main"
+
+[dependency-groups]
+dev = ["pytest", "playwright", "ipykernel", "matplotlib"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["toktox_gui"]

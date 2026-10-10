@@ -1,0 +1,404 @@
+"""Read a TokaMaker+TORAX run saved as IMAS netCDF (written by tmtx_to_imas.py) into numpy.
+
+File layout: each IDS is the netCDF group "<ids>/0", with variables named by their dotted
+Data Dictionary path (arrays of structures flattened onto a leading index). Conventions:
+
+* Ragged arrays are padded with the netCDF fill value; it is read as NaN.
+* The writer stores a failed G-S solve as zeros (it applies nan_to_num), so a TokaMaker
+  slice with Ip == 0 is marked failed and its TokaMaker quantities are set to NaN.
+* DD units are converted to the units pulse_design plots in: psi in Wb/rad (DD: Wb),
+  T in keV (DD: eV), MA, MW, 1e20 m^-3, and coil currents in MA-turns (DD: A per winding).
+* summary is on TORAX's fine time base; the other IDSs are on the TokaMaker slice times.
+"""
+import re
+from pathlib import Path
+
+import netCDF4
+import numpy as np
+
+TWO_PI = 2.0 * np.pi
+IDS_NAMES = ("equilibrium", "core_profiles", "core_transport", "pf_active", "wall", "summary")
+
+# Time traces: (key, label, unit, [(series name, ids, DD path, scale)]).
+# A path ending in "[k]" takes element k of a profile (e.g. its axis or edge value).
+# "core_transport:<model>" selects a core_transport model by identifier name.
+TRACE_TABLE = [
+    ("Ip", "I_p", "MA", [("TM", "equilibrium", "time_slice.global_quantities.ip", 1e-6),
+                         ("TX", "summary", "global_quantities.ip.value", 1e-6),
+                         ("TX non-inductive", "summary", "global_quantities.current_non_inductive.value", 1e-6),
+                         ("TX bootstrap", "summary", "global_quantities.current_bootstrap.value", 1e-6),
+                         ("TX ohmic", "summary", "global_quantities.current_ohm.value", 1e-6)]),
+    ("Vloop", "V_loop", "V", [("TX", "summary", "global_quantities.v_loop.value", 1.0)]),
+    ("q95", "q_95", "", [("TM", "equilibrium", "time_slice.global_quantities.q_95", 1.0),
+                         ("TX", "summary", "global_quantities.q_95.value", 1.0)]),
+    ("q0", "q_0", "", [("TM", "equilibrium", "time_slice.global_quantities.q_axis", 1.0),
+                       ("TX", "core_profiles", "profiles_1d.q[0]", 1.0)]),
+    ("betaN", "β_N", "", [("TM", "equilibrium", "time_slice.global_quantities.beta_tor_norm", 1.0),
+                          ("TX", "summary", "global_quantities.beta_tor_norm.value", 1.0)]),
+    ("betap", "β_p", "", [("TM", "equilibrium", "time_slice.global_quantities.beta_pol", 1.0),
+                          ("TX", "summary", "global_quantities.beta_pol.value", 1.0)]),
+    ("li", "l_i(3)", "", [("TM", "equilibrium", "time_slice.global_quantities.li_3", 1.0),
+                          ("TX", "summary", "global_quantities.li_3.value", 1.0)]),
+    ("Q", "Q", "", [("TX", "summary", "global_quantities.fusion_gain.value", 1.0)]),
+    # summary.fusion.power holds TORAX's P_alpha_total, not the total fusion power: the file's
+    # Q equals 5 * fusion.power / (P_aux + P_ohm).
+    ("P", "P", "MW", [("ohmic", "summary", "global_quantities.power_ohm.value", 1e-6),
+                      ("radiated", "summary", "global_quantities.power_radiated.value", 1e-6),
+                      ("loss (SOL)", "summary", "global_quantities.power_loss.value", 1e-6),
+                      ("alpha", "summary", "fusion.power.value", 1e-6),
+                      ("aux", "summary", "heating_current_drive.power_additional.value", 1e-6)]),
+    ("ne", "n_e", "1e20 m^-3", [("line avg", "summary", "line_average.n_e.value", 1e-20),
+                                ("vol avg", "summary", "volume_average.n_e.value", 1e-20),
+                                ("core", "summary", "local.magnetic_axis.n_e.value", 1e-20),
+                                ("edge", "core_profiles", "profiles_1d.electrons.density[-1]", 1e-20)]),
+    ("fGW", "f_GW", "", [("TX", "summary", "global_quantities.greenwald_fraction.value", 1.0)]),
+    ("T", "T", "keV", [("T_e core", "summary", "local.magnetic_axis.t_e.value", 1e-3),
+                       ("T_i core", "summary", "local.magnetic_axis.t_i_average.value", 1e-3),
+                       ("T_e vol avg", "summary", "volume_average.t_e.value", 1e-3),
+                       ("T_i vol avg", "summary", "volume_average.t_i_average.value", 1e-3),
+                       ("T_e edge", "core_profiles", "profiles_1d.electrons.temperature[-1]", 1e-3)]),
+    ("H98", "H_98", "", [("TX", "summary", "global_quantities.h_98.value", 1.0)]),
+    ("tauE", "τ_E", "s", [("TX", "summary", "global_quantities.tau_energy.value", 1.0)]),
+    ("pax", "p_axis", "MPa", [("TM", "equilibrium", "time_slice.profiles_1d.pressure[0]", 1e-6),
+                              ("TX thermal", "core_profiles", "profiles_1d.pressure_thermal[0]", 1e-6)]),
+    ("psi", "ψ", "Wb/rad", [("TM axis", "equilibrium", "time_slice.global_quantities.psi_axis", 1 / TWO_PI),
+                            ("TM LCFS", "equilibrium", "time_slice.global_quantities.psi_boundary", 1 / TWO_PI),
+                            ("TX axis", "core_profiles", "profiles_1d.grid.psi[0]", 1 / TWO_PI),
+                            ("TX LCFS", "core_profiles", "profiles_1d.grid.psi[-1]", 1 / TWO_PI)]),
+    ("Wmhd", "W_MHD", "MJ", [("TM", "equilibrium", "time_slice.global_quantities.energy_mhd", 1e-6)]),
+    ("Efus", "E_fusion", "GJ", [("TX", "summary", "global_quantities.fusion_fluence.value", 1e-9)]),
+    ("shape", "κ, δ", "", [("κ", "equilibrium", "time_slice.boundary.elongation", 1.0),
+                           ("δ", "equilibrium", "time_slice.boundary.triangularity", 1.0),
+                           ("δ_upper", "equilibrium", "time_slice.boundary.triangularity_upper", 1.0),
+                           ("δ_lower", "equilibrium", "time_slice.boundary.triangularity_lower", 1.0)]),
+    ("geo", "R, a", "m", [("R_geo", "equilibrium", "time_slice.boundary.geometric_axis.r", 1.0),
+                          ("R_axis", "equilibrium", "time_slice.global_quantities.magnetic_axis.r", 1.0),
+                          ("a", "equilibrium", "time_slice.boundary.minor_radius", 1.0)]),
+    ("Z", "Z", "m", [("Z_axis", "equilibrium", "time_slice.global_quantities.magnetic_axis.z", 1.0),
+                     ("Z_current centre", "equilibrium", "time_slice.global_quantities.current_centre.z", 1.0)]),
+    ("volume", "volume", "m^3", [("TM", "equilibrium", "time_slice.global_quantities.volume", 1.0)]),
+    ("B0", "B_0", "T", [("TX", "summary", "global_quantities.b0.value", 1.0)]),
+]
+
+# Profiles: (key, label, unit, log axis, [(series name, ids, DD path, scale)]).
+PROFILE_TABLE = [
+    ("q", "q", "", False, [("TM", "equilibrium", "time_slice.profiles_1d.q", 1.0),
+                           ("TX", "core_profiles", "profiles_1d.q", 1.0)]),
+    ("T", "T", "keV", False, [("T_e", "core_profiles", "profiles_1d.electrons.temperature", 1e-3),
+                              ("T_i", "core_profiles", "profiles_1d.t_i_average", 1e-3)]),
+    ("n", "n", "1e20 m^-3", False, [("n_e", "core_profiles", "profiles_1d.electrons.density", 1e-20),
+                                    ("n_i", "core_profiles", "profiles_1d.ion.density", 1e-20)]),
+    ("j", "j", "MA/m^2", False, [("total", "core_profiles", "profiles_1d.j_total", 1e-6),
+                                 ("ohmic", "core_profiles", "profiles_1d.j_ohmic", 1e-6),
+                                 ("bootstrap", "core_profiles", "profiles_1d.j_bootstrap", 1e-6),
+                                 ("non-inductive", "core_profiles", "profiles_1d.j_non_inductive", 1e-6)]),
+    ("p", "p", "MPa", False, [("TM", "equilibrium", "time_slice.profiles_1d.pressure", 1e-6),
+                              ("TX thermal", "core_profiles", "profiles_1d.pressure_thermal", 1e-6)]),
+    # TokaMaker's own convention for flux derivatives is per Wb/rad: d/dpsi[Wb/rad] = 2 pi d/dpsi[Wb].
+    ("dp", "p′", "MPa/(Wb/rad)", False, [("TM", "equilibrium", "time_slice.profiles_1d.dpressure_dpsi", 1e-6 * TWO_PI)]),
+    ("ffp", "FF′", "T^2 m^2/(Wb/rad)", False, [("TM", "equilibrium", "time_slice.profiles_1d.f_df_dpsi", TWO_PI)]),
+    ("f", "F", "T m", False, [("TM", "equilibrium", "time_slice.profiles_1d.f", 1.0)]),
+    ("psi", "ψ", "Wb/rad", False, [("TM", "equilibrium", "time_slice.profiles_1d.psi", 1 / TWO_PI),
+                                   ("TX", "core_profiles", "profiles_1d.grid.psi", 1 / TWO_PI)]),
+    ("invR", "⟨1/R⟩", "1/m", False, [("TM", "equilibrium", "time_slice.profiles_1d.gm9", 1.0)]),
+    ("invR2", "⟨1/R²⟩", "1/m^2", False, [("TM", "equilibrium", "time_slice.profiles_1d.gm1", 1.0)]),
+    ("shape", "κ, δ", "", False, [("κ", "equilibrium", "time_slice.profiles_1d.elongation", 1.0),
+                                  ("δ_upper", "equilibrium", "time_slice.profiles_1d.triangularity_upper", 1.0),
+                                  ("δ_lower", "equilibrium", "time_slice.profiles_1d.triangularity_lower", 1.0)]),
+    ("Rio", "R in/out", "m", False, [("R_inboard", "equilibrium", "time_slice.profiles_1d.r_inboard", 1.0),
+                                     ("R_outboard", "equilibrium", "time_slice.profiles_1d.r_outboard", 1.0)]),
+    ("chi", "χ", "m^2/s", True, [("χ_e turb", "core_transport:anomalous", "model.profiles_1d.electrons.energy.d", 1.0),
+                                 ("χ_i turb", "core_transport:anomalous", "model.profiles_1d.ion.energy.d", 1.0),
+                                 ("χ_e neo", "core_transport:neoclassical", "model.profiles_1d.electrons.energy.d", 1.0),
+                                 ("χ_i neo", "core_transport:neoclassical", "model.profiles_1d.ion.energy.d", 1.0)]),
+    ("D", "D_e", "m^2/s", True, [("turb", "core_transport:anomalous", "model.profiles_1d.electrons.particles.d", 1.0),
+                                 ("neo", "core_transport:neoclassical", "model.profiles_1d.electrons.particles.d", 1.0)]),
+]
+
+
+def load_run(path):
+    """Read one run. Returns a dict of numpy arrays; anything the file lacks is None."""
+    path = Path(path).expanduser().resolve()
+    ds = netCDF4.Dataset(path)
+    g = {name: ds[f"{name}/0"] for name in IDS_NAMES if name in ds.groups and "0" in ds[name].groups}
+    if "equilibrium" not in g:
+        raise ValueError(f"{path} has no equilibrium IDS; is it a tmtx_to_imas output?")
+    eq = g["equilibrium"]
+
+    def get(ids, name):
+        """Variable as a float array, netCDF fill read as NaN; None if absent."""
+        if ids not in g or name not in g[ids].variables:
+            return None
+        return np.ma.filled(np.ma.asarray(g[ids][name][:], dtype=float), np.nan)
+
+    def text(ids, name):
+        return str(g[ids][name][...]) if ids in g and name in g[ids].variables else ""
+
+    t = get("equilibrium", "time")
+    nt = len(t)
+    failed = get("equilibrium", "time_slice.global_quantities.ip") == 0
+    t_sum = get("summary", "time")
+
+    # Index of each core_transport model by identifier name ("anomalous", "neoclassical").
+    ct_models = {}
+    if "core_transport" in g and "model.identifier.name" in g["core_transport"].variables:
+        ct_models = {str(n): k for k, n in enumerate(g["core_transport"]["model.identifier.name"][:])}
+
+    def series_values(ids, dd_path, scale):
+        """(time base, values) for one table entry, or None if the file lacks it."""
+        index = None
+        m = re.fullmatch(r"(.*)\[(-?\d+)\]", dd_path)
+        if m:
+            dd_path, index = m.group(1), int(m.group(2))
+        if ids.startswith("core_transport:"):
+            model = ids.split(":", 1)[1]
+            y = get("core_transport", dd_path)
+            if y is None or model not in ct_models:
+                return None
+            y = y[ct_models[model]]
+            ids = "core_transport"
+        else:
+            y = get(ids, dd_path)
+            if y is None:
+                return None
+        if y.ndim == 3:  # [time, ion, rho]: the run carries a single main-ion species
+            y = y[:, 0, :]
+        if index is not None:
+            y = y[:, index]
+        y = y * scale
+        if ids == "equilibrium":
+            y[failed] = np.nan
+        if not np.isfinite(y).any():
+            return None
+        return (t_sum if ids == "summary" else t), y
+
+    # ── Time traces ─────────────────────────────────────────────────────────────────────────
+    traces = {}
+    for key, label, unit, entries in TRACE_TABLE:
+        series = []
+        for name, ids, dd_path, scale in entries:
+            got = series_values(ids, dd_path, scale)
+            if got is not None:
+                series.append({"name": name, "t": got[0], "y": got[1], "tm": got[0] is t})
+        if series:
+            traces[key] = {"label": label, "unit": unit, "series": series}
+
+    # Flux consumed, as pulse_design defines it: -(psi_lcfs(t) - psi_lcfs(0)) in Wb.
+    flux = []
+    for name, ids, dd_path in (("TM", "equilibrium", "time_slice.global_quantities.psi_boundary"),
+                               ("TX", "core_profiles", "profiles_1d.grid.psi[-1]")):
+        got = series_values(ids, dd_path, 1.0)
+        if got is not None:
+            y = got[1]
+            flux.append({"name": name, "t": got[0], "y": -(y - y[np.isfinite(y)][0]), "tm": got[0] is t})
+    if flux:
+        traces["flux"] = {"label": "flux consumed", "unit": "Wb", "series": flux}
+
+    # ── Coils ───────────────────────────────────────────────────────────────────────────────
+    coils = None
+    current = get("pf_active", "coil.current.data")  # [coil, time], A per winding
+    if current is not None:
+        names = [str(n) for n in g["pf_active"]["coil.name"][:]]
+        turns = get("pf_active", "coil.element.turns_with_sign")
+        turns = None if turns is None else np.nansum(turns, axis=1)
+        if turns is not None:
+            amps = current * turns[:, None] / 1e6
+            unit = "MA-turns"
+        else:  # older files carry no turns, so only the per-winding current is known
+            amps = current / 1e6
+            unit = "MA per winding"
+        amps[:, failed] = np.nan
+        limit = get("pf_active", "coil.current_limit_max")
+        if limit is not None:
+            limit = limit[:, 0, 0] * (turns if turns is not None else 1.0) / 1e6
+        outline_r = get("pf_active", "coil.element.geometry.outline.r")
+        outline_z = get("pf_active", "coil.element.geometry.outline.z")
+        outlines = None
+        if outline_r is not None:
+            outlines = []
+            for k in range(len(names)):
+                loops = []
+                for e in range(outline_r.shape[1]):
+                    ok = np.isfinite(outline_r[k, e])
+                    if ok.any():
+                        loops.append((outline_r[k, e][ok], outline_z[k, e][ok]))
+                outlines.append(loops)
+        coils = {"names": names, "unit": unit, "current": amps, "limit": limit, "outlines": outlines}
+        # One trace row per coil family (CS, PF, ...) and one per coil.
+        families = {}
+        for k, name in enumerate(names):
+            families.setdefault(re.match(r"[A-Za-z]*", name).group(0) or name, []).append(k)
+        for fam, ks in families.items():
+            traces[f"coils:{fam}"] = {"label": f"{fam} coils", "unit": unit,
+                                      "series": [{"name": names[k], "t": t, "y": amps[k], "tm": True} for k in ks]}
+        for k, name in enumerate(names):
+            series = [{"name": name, "t": t, "y": amps[k], "tm": True}]
+            if limit is not None:
+                series += [{"name": "limit", "t": t[[0, -1]], "y": np.full(2, limit[k]), "tm": False},
+                           {"name": "-limit", "t": t[[0, -1]], "y": np.full(2, -limit[k]), "tm": False}]
+            traces[f"coil:{name}"] = {"label": name, "unit": unit, "series": series}
+
+    # ── Profiles, all on psi_N ──────────────────────────────────────────────────────────────
+    # TokaMaker profiles sit on psi_norm; TORAX profiles on rho_pol_norm = sqrt(psi_N).
+    first_ok = int(np.flatnonzero(~failed)[0])
+    grids = {"equilibrium": get("equilibrium", "time_slice.profiles_1d.psi_norm")[first_ok]}
+    rho = get("core_profiles", "profiles_1d.grid.rho_pol_norm")
+    if rho is not None:
+        grids["core_profiles"] = rho[0] ** 2
+    rho = get("core_transport", "model.profiles_1d.grid_d.rho_pol_norm")
+    if rho is not None:
+        grids["core_transport"] = rho[0, 0] ** 2
+
+    profiles = {}
+    for key, label, unit, log, entries in PROFILE_TABLE:
+        series = []
+        for name, ids, dd_path, scale in entries:
+            got = series_values(ids, dd_path, scale)
+            if got is not None:
+                series.append({"name": name, "psiN": grids[ids.split(":")[0]], "y": got[1]})
+        if series:
+            profiles[key] = {"label": label, "unit": unit, "log": log, "series": series}
+    sigma = get("core_profiles", "profiles_1d.conductivity_parallel")
+    if sigma is not None:
+        with np.errstate(divide="ignore"):
+            eta = np.where(sigma > 0, 1.0 / sigma, np.nan)
+        profiles["eta"] = {"label": "η", "unit": "Ω m", "log": True,
+                           "series": [{"name": "TX", "psiN": grids["core_profiles"], "y": eta}]}
+
+    # Every other time trace and profile in the file, under its DD path and units.
+    used = {(ids.split(":")[0], re.sub(r"\[-?\d+\]$", "", p)) for table in (TRACE_TABLE, PROFILE_TABLE)
+            for entry in table for _, ids, p, _ in entry[-1]}
+    used.add(("core_profiles", "profiles_1d.conductivity_parallel"))
+    for ids in ("summary", "equilibrium", "core_profiles"):
+        if ids not in g:
+            continue
+        for name, var in g[ids].variables.items():
+            if name.endswith(":shape") or name == "time" or name.endswith(".time") or (ids, name) in used:
+                continue
+            if not np.issubdtype(var.dtype, np.floating) or var.dimensions[:1] != ("time",):
+                continue
+            unit = getattr(var, "units", "")
+            if var.ndim == 1:
+                got = series_values(ids, name, 1.0)
+                if got is not None:
+                    traces[f"raw:{ids}:{name}"] = {"label": f"{ids}: {name}", "unit": unit, "raw": True,
+                                                   "series": [{"name": name.split(".")[-1], "t": got[0], "y": got[1],
+                                                               "tm": got[0] is t}]}
+            elif var.ndim == 2 and ids in grids and var.shape[1] == len(grids[ids]):
+                got = series_values(ids, name, 1.0)
+                if got is not None:
+                    profiles[f"raw:{ids}:{name}"] = {"label": f"{ids}: {name}", "unit": unit, "log": False, "raw": True,
+                                                     "series": [{"name": name.split(".")[-1], "psiN": grids[ids],
+                                                                 "y": got[1]}]}
+
+    # ── Equilibrium geometry ────────────────────────────────────────────────────────────────
+    r_out = get("equilibrium", "time_slice.boundary.outline.r")
+    z_out = get("equilibrium", "time_slice.boundary.outline.z")
+    lcfs = []
+    for i in range(nt):
+        ok = np.isfinite(r_out[i])
+        lcfs.append((r_out[i][ok], z_out[i][ok]) if ok.any() and not failed[i] else (np.zeros(0), np.zeros(0)))
+
+    def tm(name):
+        y = get("equilibrium", name)
+        if y is not None:
+            y[failed] = np.nan
+        return y
+
+    maps = None
+    psi_2d = tm("time_slice.profiles_2d.psi")
+    if psi_2d is not None:
+        first = int(np.flatnonzero(np.isfinite(get("equilibrium", "time_slice.profiles_2d.grid.dim1")[:, 0, 0]))[0])
+        R = get("equilibrium", "time_slice.profiles_2d.grid.dim1")[first, 0]
+        Z = get("equilibrium", "time_slice.profiles_2d.grid.dim2")[first, 0]
+        psi_axis = tm("time_slice.global_quantities.psi_axis")
+        psi_lcfs = tm("time_slice.global_quantities.psi_boundary")
+        # Normalised flux, so a contour level means the same surface at every time slice.
+        # Maps are stored [t, R, Z]; transposed here to [t, Z, R], the row order plotting wants.
+        maps = {"R": R, "Z": Z,
+                "psiN": ((psi_2d[:, 0] - psi_axis[:, None, None])
+                         / (psi_lcfs - psi_axis)[:, None, None]).transpose(0, 2, 1)}
+        j_phi = tm("time_slice.profiles_2d.j_phi")
+        if j_phi is not None:
+            maps["j_phi"] = j_phi[:, 0].transpose(0, 2, 1) / 1e6  # MA/m^2
+        b_r, b_z = tm("time_slice.profiles_2d.b_field_r"), tm("time_slice.profiles_2d.b_field_z")
+        if b_r is not None and b_z is not None:
+            maps["B_pol"] = np.hypot(b_r[:, 0], b_z[:, 0]).transpose(0, 2, 1)
+
+    xpoints = {"r": tm("time_slice.contour_tree.node.r"), "z": tm("time_slice.contour_tree.node.z")}
+    if xpoints["r"] is None:
+        xpoints = None
+    xpoint_targets = {"r": get("equilibrium", "time_slice.constraints.x_point.position_measured.r"),
+                      "z": get("equilibrium", "time_slice.constraints.x_point.position_measured.z")}
+    if xpoint_targets["r"] is None:
+        xpoint_targets = None
+    # The writer files strike-point targets under position_reconstructed.
+    strike_targets = {"r": get("equilibrium", "time_slice.constraints.strike_point.position_reconstructed.r"),
+                      "z": get("equilibrium", "time_slice.constraints.strike_point.position_reconstructed.z")}
+    if strike_targets["r"] is None:
+        strike_targets = None
+    axis = {"r": tm("time_slice.global_quantities.magnetic_axis.r"),
+            "z": tm("time_slice.global_quantities.magnetic_axis.z")}
+
+    # ── Wall ────────────────────────────────────────────────────────────────────────────────
+    wall = None
+    if "wall" in g:
+        wall = {"limiter": [], "vessel": []}
+        lim_r = get("wall", "description_2d.limiter.unit.outline.r")
+        lim_z = get("wall", "description_2d.limiter.unit.outline.z")
+        if lim_r is not None:
+            for k in range(lim_r.shape[1]):
+                ok = np.isfinite(lim_r[0, k])
+                wall["limiter"].append((lim_r[0, k][ok], lim_z[0, k][ok]))
+        for kind in ("annular.outline_outer", "annular.outline_inner", "element.outline"):
+            v_r = get("wall", f"description_2d.vessel.unit.{kind}.r")
+            v_z = get("wall", f"description_2d.vessel.unit.{kind}.z")
+            if v_r is None:
+                continue
+            v_r, v_z = v_r[0], v_z[0]  # [unit, point] for annular, [unit, element, point] for elements
+            if v_r.ndim == 2:
+                v_r, v_z = v_r[:, None, :], v_z[:, None, :]
+            for k in range(v_r.shape[0]):
+                for e in range(v_r.shape[1]):
+                    ok = np.isfinite(v_r[k, e])
+                    if ok.any():
+                        wall["vessel"].append((v_r[k, e][ok], v_z[k, e][ok]))
+
+    # ── Inventory of every numeric variable, for the File tab ───────────────────────────────
+    inventory = []
+    for ids, group in g.items():
+        for name, var in group.variables.items():
+            if name.endswith(":shape") or not np.issubdtype(var.dtype, np.number):
+                continue
+            inventory.append({"ids": ids, "path": name, "units": getattr(var, "units", ""),
+                              "dims": " × ".join(var.dimensions) or "scalar", "shape": str(var.shape)})
+
+    run = {
+        "path": str(path), "name": path.stem,
+        "comment": text("equilibrium", "ids_properties.comment"),
+        "provider": text("equilibrium", "ids_properties.provider"),
+        "created": text("equilibrium", "ids_properties.creation_date"),
+        "dd_version": ds.getncattr("data_dictionary_version") if "data_dictionary_version" in ds.ncattrs() else "",
+        "ids": list(g),
+        "t": t, "failed": failed, "t_summary": t_sum,
+        "traces": traces, "profiles": profiles,
+        "lcfs": lcfs, "maps": maps, "xpoints": xpoints, "xpoint_targets": xpoint_targets,
+        "strike_targets": strike_targets, "axis": axis, "coils": coils, "wall": wall,
+        "inventory": inventory,
+    }
+    ds.close()
+    return run
+
+
+def value_at(run, key, series_name, time):
+    """One trace series interpolated to a time (NaN outside its range or where it is NaN)."""
+    trace = run["traces"].get(key)
+    if trace is None:
+        return np.nan
+    for s in trace["series"]:
+        if s["name"] == series_name:
+            ok = np.isfinite(s["y"])
+            if not ok.any() or time < s["t"][ok][0] or time > s["t"][ok][-1]:
+                return np.nan
+            return float(np.interp(time, s["t"][ok], s["y"][ok]))
+    return np.nan
