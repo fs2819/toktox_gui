@@ -60,3 +60,13 @@ The viewer is built in this repo. The main sample is `v3a_baseline_super.nc` (39
 - Drag-scrub is shift+hover rather than a true drag.
 - Light theme only.
 - The slider steps by slice; time-based navigation is through the traces.
+
+## 2026-10-09: dark mode
+- **Theme switch:** ◐ system / ☀ light / ☾ dark, remembered per browser. "system" follows macOS live.
+- **Figures:** they take `theme=`, and `figures.THEMES` holds the palette's light and dark
+  steps. In dark mode the magnitude ramp and the time ordering run dark → bright.
+- **Page colours:** CSS variables prefixed `--tt-`, since DataTable defines its own `--hover`.
+  Dash 4 components are themed through their `--Dash-*` variables.
+- **Fixed: Dash dropdown persistence.** It restored an empty selection over the defaults, so
+  the trace and profile pickers showed nothing while traces were drawn. A `picks` store in
+  localStorage replaces it.

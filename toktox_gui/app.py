@@ -496,6 +496,8 @@ def file_page(run):
             data=run["inventory"], columns=[{"name": c, "id": c} for c in ("ids", "path", "units", "dims", "shape")],
             filter_action="native", sort_action="native", page_size=40,
             style_cell={"fontFamily": "Menlo, monospace", "fontSize": "11px", "textAlign": "left",
-                        "padding": "2px 8px"},
-            style_header={"fontWeight": "600"}),
+                        "padding": "2px 8px", "backgroundColor": "var(--tt-panel)", "color": "var(--tt-ink)",
+                        "border": "1px solid var(--tt-line)"},
+            style_filter={"backgroundColor": "var(--tt-panel)", "color": "var(--tt-ink)"},
+            style_header={"fontWeight": "600", "backgroundColor": "var(--tt-hover)", "color": "var(--tt-ink)"}),
     ])
