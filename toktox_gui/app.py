@@ -448,6 +448,8 @@ def file_page(run):
         ("equilibrium slices", f"{len(t)} from {t[0]:.2f} to {t[-1]:.2f} s"),
         ("summary samples", f"{len(ts)} from {ts[0]:.2f} to {ts[-1]:.2f} s" if ts is not None else "none"),
         ("failed G-S solves", ", ".join(f"{k} (t = {t[k]:.2f} s)" for k in failed) or "none"),
+        ("failures found via", "run log beside the file" if run["failed_from_log"].any()
+         else "Ip = 0 in the file (no run log beside it)"),
         ("2-D maps", "yes" if run["maps"] is not None else "no (older file)"),
         ("wall", "yes" if run["wall"] is not None else "no (older file)"),
         ("coil currents", run["coils"]["unit"] if run["coils"] is not None else "none"),

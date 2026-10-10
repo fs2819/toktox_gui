@@ -74,3 +74,16 @@ def test_matches_pulse_design_movie_frame():
     assert value_at(run, "geo", "R_geo", t) == pytest.approx(4.602, abs=1e-3)
     assert value_at(run, "B0", "TX", t) == pytest.approx(8.497, abs=1e-3)
     assert value_at(run, "pax", "TM", t) == pytest.approx(2.4799, rel=2e-3)  # MPa
+
+
+def test_failures_read_from_run_log():
+    # The original run directory keeps the log beside the .nc; its last loop lists 10 failed solves
+    # that the file itself stores as plausible equilibria (notes/OFT_CHANGES.md item 15).
+    from pathlib import Path
+    path = Path("~/fsheehan_drive/02_areas/Columbia/01_Columbia_projects/arc_v3a/TokaMaker_TORAX_outputs/"
+                "v3a_baseline_super_2026-10-09_114710/v3a_baseline_super.nc").expanduser()
+    if not path.exists():
+        pytest.skip("original run directory not found")
+    run = load_run(path)
+    assert run["t"][run["failed"]].tolist() == [0.8, 20.0, 30.0, 915.6, 933.2, 937.2, 940.4, 943.2, 943.6, 944.4]
+    assert np.isnan(run["traces"]["Ip"]["series"][0]["y"][run["failed"]]).all()

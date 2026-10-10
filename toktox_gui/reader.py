@@ -137,6 +137,8 @@ def load_run(path):
     t = get("equilibrium", "time")
     nt = len(t)
     failed = get("equilibrium", "time_slice.global_quantities.ip") == 0
+    failed_from_log = failures_in_run_log(path, t)
+    failed |= failed_from_log
     t_sum = get("summary", "time")
 
     # Index of each core_transport model by identifier name ("anomalous", "neoclassical").
@@ -389,7 +391,7 @@ def load_run(path):
         "created": text("equilibrium", "ids_properties.creation_date"),
         "dd_version": ds.getncattr("data_dictionary_version") if "data_dictionary_version" in ds.ncattrs() else "",
         "ids": list(g),
-        "t": t, "failed": failed, "t_summary": t_sum,
+        "t": t, "failed": failed, "failed_from_log": failed_from_log, "t_summary": t_sum,
         "traces": traces, "profiles": profiles,
         "lcfs": lcfs, "maps": maps, "xpoints": xpoints, "xpoint_targets": xpoint_targets,
         "strike_targets": strike_targets, "axis": axis, "coils": coils, "wall": wall,
@@ -397,6 +399,32 @@ def load_run(path):
     }
     ds.close()
     return run
+
+
+def failures_in_run_log(path, t):
+    """Slices whose G-S solve failed in the final loop, from the TokaMaker_TORAX log beside the file.
+
+    The writer stores some failed solves as plausible-looking equilibria (notes/OFT_CHANGES.md
+    item 15), so the file alone cannot flag them. The log's last "Loop N TokaMaker:" section
+    lists them as "TM FAIL at t=...s". No log next to the file: nothing is flagged.
+    """
+    failed = np.zeros(len(t), dtype=bool)
+    logs = sorted(Path(path).parent.glob("TokaMaker_TORAX_log_*.log"))
+    if len(logs) != 1:
+        return failed
+    lines = logs[0].read_text(errors="replace").splitlines()
+    starts = [k for k, line in enumerate(lines) if re.match(r"\s*Loop \d+ TokaMaker:", line)]
+    if not starts:
+        return failed
+    for line in lines[starts[-1]:]:
+        if re.match(r"\s*Loop \d+ timing:", line):
+            break
+        m = re.search(r"TM FAIL at t=([-\d.]+)s", line)
+        if m:
+            k = int(np.argmin(np.abs(t - float(m.group(1)))))
+            if abs(t[k] - float(m.group(1))) < 0.01:  # the log prints times to 0.01 s
+                failed[k] = True
+    return failed
 
 
 def value_at(run, key, series_name, time):

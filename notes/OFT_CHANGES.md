@@ -73,3 +73,12 @@ None of these are made yet. They are for a new branch of `fs2819-OpenFUSIONToolk
     MA-turns. The writer takes `tmtx._coil_bounds` as it stands after `fly()`, which looks like
     the rate-limited bound of the last solve. Write the user's static bounds instead, and the
     per-solve bounds (the "tunnel") as their own time series.
+
+15. **Failed solves in the final loop look like real equilibria.** In the v3a_baseline_super run,
+    the log reports 10 failed solves in loop 3 (t = 0.8, 20, 30, 915.6, 933.2, …). The `.nc`
+    holds plausible values at those times: Ip, q95, the LCFS, the 2-D maps, all close to their
+    neighbours. That is likely the previous loop's equilibrium or the unconverged last iterate,
+    and nothing in the file marks it. Ip == 0 only catches failures where no equilibrium object
+    exists. Write the solve status per slice to `equilibrium.time_slice.convergence.result`
+    (plus `iterations_n`), or leave failed slices empty. The viewer reads the run log as a
+    stopgap.
