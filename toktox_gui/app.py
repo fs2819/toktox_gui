@@ -162,7 +162,24 @@ def file_bar(prefix, placeholder, button):
     ])
 
 
-def build_layout(initial_path=None):
+def theme_controls():
+    """The theme switch and the resolved theme ("light"/"dark") that figure callbacks read.
+
+    toktox_studio puts these in its own header and builds the viewer without them.
+    """
+    return [dcc.Dropdown(id="theme-choice", options=[{"label": "◐ system", "value": "system"},
+                                                    {"label": "☀ light", "value": "light"},
+                                                    {"label": "☾ dark", "value": "dark"}],
+                         value="system", clearable=False, searchable=False, persistence=True,
+                         persistence_type="local", className="tt-theme"),
+            dcc.Store(id="theme", data="light")]
+
+
+def register_theme(app):
+    app.clientside_callback(ClientsideFunction("toktox", "theme"), Output("theme", "data"), Input("theme-choice", "value"))
+
+
+def build_layout(initial_path=None, own_theme=True):
     return html.Div(className="tt-root", children=[
         html.Datalist(id="recent-files", children=[html.Option(value=p) for p in read_recent()]),
         html.Div(className="tt-header", children=[
@@ -171,6 +188,7 @@ def build_layout(initial_path=None):
             file_bar("ref", "compare with another run (optional)", "Compare"),
             html.Button("✕ ref", id="ref-clear", className="tt-btn", title="stop comparing"),
             html.Div(id="message", className="tt-message"),
+            *(theme_controls() if own_theme else []),
         ]),
         html.Div(className="tt-timebar", children=[
             html.Button("▶ Play", id="play", className="tt-btn tt-btn--primary", style={"width": "78px"}),
@@ -199,16 +217,14 @@ def build_layout(initial_path=None):
                 dcc.Graph(id="eq-graph", className="tt-graph", config=GRAPH_CONFIG),
             ]),
             html.Div(style=COLUMN, children=[
-                dcc.Dropdown(id="trace-pick", multi=True, value=DEFAULT_TRACES, persistence=True,
-                             persistence_type="local", placeholder="add time traces…", className="tt-pick"),
+                dcc.Dropdown(id="trace-pick", multi=True, placeholder="add time traces…", className="tt-pick"),
                 dcc.Graph(id="traces", className="tt-graph", config=GRAPH_CONFIG),
                 html.Div("click a trace to jump · hold shift and hover to scrub · ← → step",
                          className="tt-hint"),
             ]),
             html.Div(style=COLUMN, children=[
                 html.Div(style={"display": "flex", "gap": "8px", "alignItems": "center"}, children=[
-                    dcc.Dropdown(id="prof-pick", multi=True, value=DEFAULT_PROFILES, persistence=True,
-                                 persistence_type="local", placeholder="add profiles…", className="tt-pick",
+                    dcc.Dropdown(id="prof-pick", multi=True, placeholder="add profiles…", className="tt-pick",
                                  style={"flex": 1}),
                     dcc.RadioItems(id="prof-x", options=[{"label": "ψ_N", "value": "psiN"},
                                                          {"label": "ρ_pol", "value": "rho"}],
@@ -221,8 +237,7 @@ def build_layout(initial_path=None):
         html.Div(id="page-evolution", className="tt-page tt-evolution", style={"display": "none"}, children=[
             html.Div(style={**CONTROL_ROW, "gridColumn": "1 / -1"}, children=[
                 html.Span("profile"),
-                dcc.Dropdown(id="evo-key", value="T", clearable=False, persistence=True, persistence_type="local",
-                             style={"width": "320px"}),
+                dcc.Dropdown(id="evo-key", clearable=False, style={"width": "320px"}),
                 html.Span("series"),
                 dcc.Dropdown(id="evo-series", value=0, clearable=False, style={"width": "200px"}),
             ]),
@@ -233,12 +248,14 @@ def build_layout(initial_path=None):
         html.Div(id="page-coils", className="tt-page tt-coils", style={"display": "none"}, children=[
             dcc.Graph(id="coil-bars", className="tt-graph", config=GRAPH_CONFIG),
             html.Div(style=COLUMN, children=[
-                dcc.Dropdown(id="coil-pick", multi=True, persistence=True, persistence_type="local",
-                             placeholder="add coils…", className="tt-pick"),
+                dcc.Dropdown(id="coil-pick", multi=True, placeholder="add coils…", className="tt-pick"),
                 dcc.Graph(id="coil-traces", className="tt-graph", config=GRAPH_CONFIG),
             ]),
         ]),
         html.Div(id="page-file", className="tt-page tt-file", style={"display": "none"}),
+        # What was picked last time, so the next file opens on the same view. Dash's own dropdown
+        # persistence fights with options that arrive after the value, so it is not used here.
+        dcc.Store(id="picks", storage_type="local"),
         dcc.Store(id="run-path", data=initial_path),
         dcc.Store(id="ref-path"),
         dcc.Store(id="run-data"),
@@ -259,6 +276,7 @@ def create_app(initial_path=None):
     app = dash.Dash(__name__, title="toktox", update_title=None, assets_folder=str(ASSETS_DIR))
     app.layout = lambda: build_layout(initial_path)
     register_callbacks(app)
+    register_theme(app)
     return app
 
 
@@ -331,59 +349,67 @@ def register_callbacks(app):
                   Output("prof-pick", "options"), Output("prof-pick", "value"),
                   Output("coil-pick", "options"), Output("coil-pick", "value"),
                   Output("evo-key", "options"), Output("evo-key", "value"),
-                  Input("run-path", "data"),
-                  State("trace-pick", "value"), State("prof-pick", "value"), State("coil-pick", "value"),
-                  State("evo-key", "value"))
-    def options(path, trace_value, prof_value, coil_value, evo_value):
+                  Input("run-path", "data"), State("picks", "data"))
+    def options(path, picks):
+        """Options for this file, with the last selection kept where the file has it."""
         run = get_run(path)
         if run is None:
             return [], dash.no_update, [], dash.no_update, [], dash.no_update, [], dash.no_update
+        picks = picks or {}
 
         def keep(value, opts, default):
-            """The current selection where this file has it, else the defaults it has."""
             keys = [o["value"] for o in opts]
             return [k for k in (value or []) if k in keys] or [k for k in default if k in keys]
 
         traces, profiles, coils = trace_options(run, "traces"), trace_options(run, "profiles"), trace_options(run, "coils")
         coil_default = [o["value"] for o in coils if o["value"].startswith("coils:")]
-        evo = evo_value if evo_value in run["profiles"] else "T" if "T" in run["profiles"] else next(iter(run["profiles"]))
-        return (traces, keep(trace_value, traces, DEFAULT_TRACES + coil_default), profiles,
-                keep(prof_value, profiles, DEFAULT_PROFILES), coils, keep(coil_value, coils, coil_default),
-                profiles, evo)
+        evo = picks.get("evo")
+        evo = evo if evo in run["profiles"] else "T" if "T" in run["profiles"] else next(iter(run["profiles"]))
+        return (traces, keep(picks.get("traces"), traces, DEFAULT_TRACES + coil_default), profiles,
+                keep(picks.get("profiles"), profiles, DEFAULT_PROFILES), coils,
+                keep(picks.get("coils"), coils, coil_default), profiles, evo)
+
+    @app.callback(Output("picks", "data"), Input("trace-pick", "value"), Input("prof-pick", "value"),
+                  Input("coil-pick", "value"), Input("evo-key", "value"), State("trace-pick", "options"),
+                  State("picks", "data"), prevent_initial_call=True)
+    def remember_picks(traces, profiles, coils, evo, trace_options_now, picks):
+        if not trace_options_now:  # nothing loaded yet: an empty picker here is not a choice
+            return dash.no_update
+        return {**(picks or {}), "traces": traces, "profiles": profiles, "coils": coils, "evo": evo}
 
     # ── Figures, rebuilt only when the selection or the file changes ─────────────────────────
     @app.callback(Output("eq-base", "data"), Output("lcfs-base", "data"), Output("coilbar-base", "data"),
-                  Input("run-path", "data"), Input("ref-path", "data"))
-    def machine_figures(path, ref_path):
+                  Input("run-path", "data"), Input("ref-path", "data"), Input("theme", "data"))
+    def machine_figures(path, ref_path, theme):
         run, ref = get_run(path), get_run(ref_path)
         if run is None:
             return None, None, None
-        eq = figures.equilibrium_figure(run, 0, ref=ref, i_ref=0 if ref is not None else None)
-        bars = figures.coil_bars_figure(run, 0) if run["coils"] is not None else None
-        return eq.to_dict(), figures.lcfs_evolution_figure(run, 0).to_dict(), bars and bars.to_dict()
+        eq = figures.equilibrium_figure(run, 0, ref=ref, i_ref=0 if ref is not None else None, theme=theme)
+        bars = figures.coil_bars_figure(run, 0, theme) if run["coils"] is not None else None
+        return eq.to_dict(), figures.lcfs_evolution_figure(run, 0, theme=theme).to_dict(), bars and bars.to_dict()
 
     @app.callback(Output("trace-base", "data"), Input("trace-pick", "value"), Input("run-path", "data"),
-                  Input("ref-path", "data"), State("tidx", "value"))
-    def trace_figure(keys, path, ref_path, i):
+                  Input("ref-path", "data"), Input("theme", "data"), State("tidx", "value"))
+    def trace_figure(keys, path, ref_path, theme, i):
         run = get_run(path)
         if run is None:
             return None
         return figures.traces_figure(run, keys or [], min(i or 0, len(run["t"]) - 1), ref=get_run(ref_path),
-                                     cursor=False).to_dict()
+                                     cursor=False, theme=theme).to_dict()
 
     @app.callback(Output("coiltrace-base", "data"), Input("coil-pick", "value"), Input("run-path", "data"),
-                  Input("ref-path", "data"), State("tidx", "value"))
-    def coil_trace_figure(keys, path, ref_path, i):
+                  Input("ref-path", "data"), Input("theme", "data"), State("tidx", "value"))
+    def coil_trace_figure(keys, path, ref_path, theme, i):
         run = get_run(path)
         if run is None:
             return None
         return figures.traces_figure(run, keys or [], min(i or 0, len(run["t"]) - 1), ref=get_run(ref_path),
-                                     cursor=False).to_dict()
+                                     cursor=False, theme=theme).to_dict()
 
     @app.callback(Output("prof-base", "data"), Output("prof-data", "data"), Input("prof-pick", "value"),
                   Input("prof-x", "value"), Input("run-path", "data"), Input("ref-path", "data"),
-                  State("tidx", "value"))
-    def profile_figure(keys, x_coord, path, ref_path, i):
+                  Input("theme", "data"), State("tidx", "value"))
+    def profile_figure(keys, x_coord, path, ref_path, theme, i):
         run, ref = get_run(path), get_run(ref_path)
         if run is None:
             return None, None
@@ -392,7 +418,7 @@ def register_callbacks(app):
         i_ref = nearest_slice(ref, run["t"][i]) if ref is not None else None
         data = {"uid": uuid.uuid4().hex, "run": profile_payload(run, keys),
                 "ref": profile_payload(ref, keys) if ref is not None else {}}
-        return figures.profiles_figure(run, keys, i, x_coord, N_PROF, ref=ref, i_ref=i_ref).to_dict(), data
+        return figures.profiles_figure(run, keys, i, x_coord, N_PROF, ref=ref, i_ref=i_ref, theme=theme).to_dict(), data
 
     @app.callback(Output("fill-data", "data"), Input("fill", "value"), Input("run-path", "data"))
     def fill_maps(fill, path):
@@ -411,15 +437,15 @@ def register_callbacks(app):
 
     @app.callback(Output("evo-base", "data"), Output("evo-snapshots", "figure"),
                   Input("evo-key", "value"), Input("evo-series", "value"), Input("prof-x", "value"),
-                  Input("run-path", "data"), State("tidx", "value"))
-    def evo_figures(key, series, x_coord, path, i):
+                  Input("run-path", "data"), Input("theme", "data"), State("tidx", "value"))
+    def evo_figures(key, series, x_coord, path, theme, i):
         run = get_run(path)
         if run is None or key not in run["profiles"] or series is None:
             return None, {}
         series = min(series, len(run["profiles"][key]["series"]) - 1)
         i = min(i or 0, len(run["t"]) - 1)
-        return (figures.evolution_figure(run, key, series, i, x_coord, N_PROF, cursor=False).to_dict(),
-                figures.profile_snapshots_figure(run, key, series, x_coord))
+        return (figures.evolution_figure(run, key, series, i, x_coord, N_PROF, cursor=False, theme=theme).to_dict(),
+                figures.profile_snapshots_figure(run, key, series, x_coord, theme=theme))
 
     # ── Time: everything below runs in the browser (assets/scrub.js) ────────────────────────
     app.clientside_callback(

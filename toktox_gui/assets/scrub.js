@@ -56,12 +56,23 @@ function nearest(times, t) {
     return best;
 }
 
+// Same stops as figures.py:THEMES[...]["div_rgb"] and ["empty"].
+const DIVERGING = {
+    light: {low: [28, 92, 171], mid: [240, 239, 236], high: [194, 59, 58], empty: "rgb(200,200,200)"},
+    dark: {low: [57, 135, 229], mid: [56, 56, 53], high: [230, 103, 103], empty: "rgb(90,90,88)"},
+};
+
+function isDark() {
+    return document.documentElement.dataset.theme === "dark";
+}
+
 function coilColor(v, clim) {
     // Same blue <-> grey <-> red map as figures.py:coil_color.
-    if (!Number.isFinite(v)) return "rgb(200,200,200)";
+    const d = DIVERGING[isDark() ? "dark" : "light"];
+    if (!Number.isFinite(v)) return d.empty;
     const a = Math.min(1, Math.abs(v) / clim);
-    const end = v < 0 ? [28, 92, 171] : [194, 59, 58];
-    const c = [240, 239, 236].map((m, k) => Math.round(m + a * (end[k] - m)));
+    const end = v < 0 ? d.low : d.high;
+    const c = d.mid.map((m, k) => Math.round(m + a * (end[k] - m)));
     return `rgb(${c[0]},${c[1]},${c[2]})`;
 }
 
@@ -160,8 +171,9 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
                 const data = eqBase.data.map(tr => {
                     const meta = tr.meta;
                     if (meta === "psi") {
-                        // Blue lines on white; dark lines when a blue fill is underneath.
-                        const color = fill && fill !== "none" ? "rgba(11,11,11,0.55)" : "#5598e7";
+                        // The theme's contour colour; neutral lines when a blue fill is underneath.
+                        const filled = fill && fill !== "none";
+                        const color = !filled ? tr.line.color : (isDark() ? "rgba(244,243,239,0.55)" : "rgba(11,11,11,0.55)");
                         return {...tr, visible: on.has("contours"), z: rows(d.psiN, i, m.nR, m.nZ, false),
                                 line: {...tr.line, color: color}};
                     }
@@ -245,6 +257,25 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
             if (trig.startsWith("next")) return Math.min(run.nt - 1, i + 1);
             if (trig.startsWith("tick")) return (i + 1) % run.nt;
             return window.dash_clientside.no_update;
+        },
+
+        theme: function (choice) {
+            // "system" follows the OS setting, live; the page's colours follow data-theme.
+            const media = window.matchMedia("(prefers-color-scheme: dark)");
+            if (!window._ttThemeWatch) {
+                window._ttThemeWatch = true;
+                media.addEventListener("change", () => {
+                    if (window._ttThemeChoice === "system") {
+                        const t = media.matches ? "dark" : "light";
+                        document.documentElement.dataset.theme = t;
+                        window.dash_clientside.set_props("theme", {data: t});
+                    }
+                });
+            }
+            window._ttThemeChoice = choice;
+            const resolved = choice === "system" || !choice ? (media.matches ? "dark" : "light") : choice;
+            document.documentElement.dataset.theme = resolved;
+            return resolved;
         },
 
         play: function (n, disabled) {

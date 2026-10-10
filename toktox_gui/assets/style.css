@@ -1,32 +1,65 @@
+/* Colours: light by default, dark when <html data-theme="dark"> (set by the theme switch).
+   The same tokens as figures.py:THEMES, so the page and the plots match. */
+:root {
+  --surface: #fcfcfb; --panel: #ffffff; --ink: #0b0b0b; --muted: #52514e; --line: #e8e7e3;
+  --input-line: #cfcdc7; --hover: #f0efec; --accent: #2a78d6; --accent-hover: #256abf; --accent-soft: #e3eefb;
+  --error: #c23b3a; --error-bg: #fbeceb; --code-bg: #f6f5f2; --warn: #9a6a00;
+  color-scheme: light;
+  /* Dash 4 component colours (dropdowns, sliders, tabs) */
+  --Dash-Fill-Interactive-Strong: var(--accent);
+  --Dash-Fill-Interactive-Weak: rgba(42, 120, 214, 0.06);
+  --Dash-Fill-Inverse-Strong: var(--panel);
+  --Dash-Fill-Primary-Hover: rgba(42, 120, 214, 0.06);
+  --Dash-Fill-Primary-Active: rgba(42, 120, 214, 0.12);
+  --Dash-Text-Primary: var(--ink);
+  --Dash-Text-Strong: var(--ink);
+  --Dash-Text-Weak: var(--muted);
+  --Dash-Stroke-Strong: var(--input-line);
+  --Dash-Stroke-Weak: var(--line);
+}
+:root[data-theme="dark"] {
+  --surface: #1a1a19; --panel: #232321; --ink: #f4f3ef; --muted: #c3c2b7; --line: #33332f;
+  --input-line: #4a4945; --hover: #2c2c2a; --accent: #3987e5; --accent-hover: #5598e7; --accent-soft: #1f3350;
+  --error: #e66767; --error-bg: #3a1f1f; --code-bg: #232321; --warn: #c98500;
+  color-scheme: dark;
+  --Dash-Fill-Interactive-Weak: rgba(57, 135, 229, 0.10);
+  --Dash-Fill-Primary-Hover: rgba(57, 135, 229, 0.12);
+  --Dash-Fill-Primary-Active: rgba(57, 135, 229, 0.20);
+  --Dash-Fill-Disabled: rgba(255, 255, 255, 0.08);
+  --Dash-Text-Disabled: rgba(244, 243, 239, 0.45);
+  --Dash-Shading-Weak: rgba(0, 0, 0, 0.5);
+  --Dash-Shading-Strong: rgba(0, 0, 0, 0.7);
+}
+
 /* Layout: header, time bar, status strip, tabs, then the active page filling the rest. */
-html, body { margin: 0; height: 100%; background: #fcfcfb; color: #0b0b0b;
+html, body { margin: 0; height: 100%; background: var(--surface); color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 13px; }
-.tt-root { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.tt-root { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--surface); }
 
 .tt-header { display: flex; align-items: center; gap: 10px; padding: 6px 12px; flex-wrap: wrap;
-  border-bottom: 1px solid #e8e7e3; }
+  border-bottom: 1px solid var(--line); flex: 0 0 auto; }
 .tt-brand { font-weight: 700; letter-spacing: 0.02em; margin-right: 4px; }
 .tt-filebar { display: flex; gap: 4px; align-items: center; }
-.tt-path { width: 340px; padding: 4px 6px; border: 1px solid #cfcdc7; border-radius: 4px;
-  font-family: Menlo, monospace; font-size: 11px; }
-.tt-message { color: #52514e; font-size: 11px; font-family: Menlo, monospace; overflow: hidden;
+.tt-path { width: 340px; padding: 4px 6px; border: 1px solid var(--input-line); border-radius: 4px;
+  font-family: Menlo, monospace; font-size: 11px; background: var(--panel); color: var(--ink); }
+.tt-message { color: var(--muted); font-size: 11px; font-family: Menlo, monospace; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 100px; }
+.tt-theme { width: 112px; font-size: 12px; }
 
-.tt-btn { padding: 4px 10px; border: 1px solid #cfcdc7; border-radius: 4px; background: white;
-  font-size: 12px; cursor: pointer; }
-.tt-btn:hover { background: #f0efec; }
-.tt-btn--primary { background: #2a78d6; border-color: #2a78d6; color: white; }
-.tt-btn--primary:hover { background: #256abf; }
+.tt-btn { padding: 4px 10px; border: 1px solid var(--input-line); border-radius: 4px; background: var(--panel);
+  color: var(--ink); font-size: 12px; cursor: pointer; }
+.tt-btn:hover { background: var(--hover); }
+.tt-btn--primary { background: var(--accent); border-color: var(--accent); color: white; }
+.tt-btn--primary:hover { background: var(--accent-hover); }
 
-.tt-timebar { display: flex; align-items: center; gap: 6px; padding: 6px 12px 0; }
-.tt-timebar .rc-slider, .tt-timebar .dash-slider { margin-top: 4px; }
-.tt-status { padding: 4px 12px 6px; font-family: Menlo, monospace; font-size: 11.5px; color: #0b0b0b;
-  white-space: nowrap; overflow-x: auto; border-bottom: 1px solid #e8e7e3; }
+.tt-timebar { display: flex; align-items: center; gap: 6px; padding: 6px 12px 0; flex: 0 0 auto; }
+.tt-status { padding: 4px 12px 6px; font-family: Menlo, monospace; font-size: 11.5px; color: var(--ink);
+  white-space: nowrap; overflow-x: auto; border-bottom: 1px solid var(--line); flex: 0 0 auto; }
 
 .tt-tabs { flex: 0 0 auto; display: flex !important; justify-content: flex-start; padding-left: 8px; }
-.tt-tab { flex: 0 0 auto !important; width: auto !important; padding: 4px 14px !important; border: none !important; border-bottom: 2px solid transparent !important;
-  background: none !important; color: #52514e; font-size: 12.5px; }
-.tt-tab--selected { border-bottom: 2px solid #2a78d6 !important; color: #0b0b0b !important; font-weight: 600; }
+.tt-tab { flex: 0 0 auto !important; width: auto !important; padding: 4px 14px !important; border: none !important;
+  border-bottom: 2px solid transparent !important; background: none !important; color: var(--muted) !important; font-size: 12.5px; }
+.tt-tab--selected { border-bottom: 2px solid var(--accent) !important; color: var(--ink) !important; font-weight: 600; }
 
 .tt-page { flex: 1 1 auto; min-height: 0; padding: 4px 8px 6px; }
 .tt-pulse { display: grid; grid-template-columns: 27% 43% 30%; gap: 4px; }
@@ -37,14 +70,28 @@ html, body { margin: 0; height: 100%; background: #fcfcfb; color: #0b0b0b;
 
 .tt-graph { flex: 1 1 auto; min-height: 0; height: 100%; }
 .tt-pick { font-size: 12px; }
-.tt-hint { color: #52514e; font-size: 10.5px; padding: 0 4px; }
-.tt-empty { color: #52514e; padding: 20px; }
+.tt-hint { color: var(--muted); font-size: 10.5px; padding: 0 4px; }
+.tt-empty { color: var(--muted); padding: 20px; }
 
 .tt-filepage { padding: 6px 10px; }
 .tt-facts { border-collapse: collapse; margin-bottom: 10px; }
-.tt-facts th { text-align: left; color: #52514e; font-weight: 500; padding: 2px 16px 2px 0; vertical-align: top; }
+.tt-facts th { text-align: left; color: var(--muted); font-weight: 500; padding: 2px 16px 2px 0; vertical-align: top; }
 .tt-facts td { font-family: Menlo, monospace; font-size: 11.5px; padding: 2px 0; }
 
 /* Time cursor drawn by scrub.js over the time-axis plots. */
 .tt-graph { position: relative; }
-.tt-cursor { position: absolute; width: 0; border-left: 1.5px dashed #0b0b0b; pointer-events: none; z-index: 5; }
+.tt-cursor { position: absolute; width: 0; border-left: 1.5px dashed var(--ink); pointer-events: none; z-index: 5; }
+
+/* Checklists and radio items */
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
+
+/* DataTables (File tab here; config tables in toktox_studio) */
+.dash-spreadsheet-container .dash-spreadsheet-inner td,
+.dash-spreadsheet-container .dash-spreadsheet-inner th { background-color: var(--panel) !important; color: var(--ink) !important;
+  border-color: var(--line) !important; }
+.dash-spreadsheet-container .dash-spreadsheet-inner th { background-color: var(--hover) !important; }
+.dash-spreadsheet-container .dash-spreadsheet-inner input { color: var(--ink) !important; background: var(--panel) !important; }
+.dash-spreadsheet-container .dash-spreadsheet-inner td.focused { background-color: var(--accent-soft) !important; }
+.dash-filter input { color: var(--ink) !important; }
+.previous-next-container, .page-number { color: var(--ink); }
+.previous-next-container button { background: var(--panel); color: var(--ink); border-color: var(--input-line); }
