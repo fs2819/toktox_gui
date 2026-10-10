@@ -252,11 +252,21 @@ def build_layout(initial_path=None):
     ])
 
 
-def create_app(initial_path=None):
-    app = dash.Dash(__name__, title="toktox", update_title=None,
-                    assets_folder=str(Path(__file__).parent / "assets"))
-    app.layout = lambda: build_layout(initial_path)
+ASSETS_DIR = Path(__file__).parent / "assets"
 
+
+def create_app(initial_path=None):
+    app = dash.Dash(__name__, title="toktox", update_title=None, assets_folder=str(ASSETS_DIR))
+    app.layout = lambda: build_layout(initial_path)
+    register_callbacks(app)
+    return app
+
+
+def register_callbacks(app):
+    """All of the viewer's callbacks, on any Dash app whose layout includes build_layout().
+
+    toktox_studio mounts the viewer this way, as one page of a larger app.
+    """
     # ── Opening files ───────────────────────────────────────────────────────────────────────
     def open_path(path, which):
         """(path or no_update, message) after trying to read the file."""
@@ -435,7 +445,6 @@ def create_app(initial_path=None):
         Output("page-pulse", "style"), Output("page-evolution", "style"), Output("page-coils", "style"),
         Output("page-file", "style"), Input("tab", "value"))
     app.clientside_callback("function (ms) { return ms; }", Output("tick", "interval"), Input("speed", "value"))
-    return app
 
 
 def file_page(run):
