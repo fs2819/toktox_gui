@@ -1,5 +1,6 @@
 """Draw the app icon, the TokaMaker doughnut inside the TORAX torus on black, into
-toktox_gui/assets/icon.png and favicon.ico.
+toktox_gui/assets/icon.png and favicon.ico, and the same logo on a transparent background into
+logo.png (512 px) and logo_128.png (a Slack emoji).
 
 The torus is cut from the TORAX logo (torax/docs/images/torax_logo_cropped.png) and moved from its
 grey background onto black; the doughnut is cut from OFT's logos/tokamaker_logo.png. The outputs
@@ -34,15 +35,12 @@ d_scale = 760 / donut.width
 donut = donut.resize((round(donut.width * d_scale), round(donut.height * d_scale)), Image.LANCZOS)
 donut_xy = (hole[0] - donut.width // 2, hole[1] - donut.height // 2 - 50)
 
-# Layers: torus, doughnut, then the near side of the torus again on top, so the doughnut sits
-# inside the ring. The near side is opaque wherever the glow is bright (all of the white rim)
-# and fades out only in the dim outer glow.
-img = Image.new("RGB", (SIZE, SIZE), BACKGROUND)
-img.paste(torus, torus_xy)
-img.paste(donut, donut_xy, donut)
+# Layers: the torus, then the doughnut minus what the near side of the torus covers, so the
+# doughnut sits inside the ring. The near side covers it completely, out to the faintest
+# visible glow.
 near = Image.new("RGB", (SIZE, SIZE), BACKGROUND)
 near.paste(torus, torus_xy)
-glow_alpha = np.clip((np.asarray(near.convert("L"), dtype=float) - 15) * 6, 0, 255)
+in_torus = np.asarray(near).max(axis=2) >= 16  # any visible glow
 # Not the hole itself: the inner wall seen through it is behind the doughnut. The hole is the
 # region around its centre inside the white rim.
 hole_region = Image.fromarray(((np.asarray(near.convert("L")) > 170) * 255).astype(np.uint8)).copy()  # writable
@@ -53,16 +51,48 @@ in_hole = np.asarray(hole_region) == 128
 rows = np.flatnonzero(in_hole.any(axis=1))
 b = (rows[-1] - rows[0]) / 2  # the hole's half-height
 y = np.arange(SIZE)[:, None]
-near_side = np.clip((y - (hole[1] - 0.6 * b)) / 30 + 0.5, 0, 1)
-mask = Image.fromarray((glow_alpha * near_side * ~in_hole).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.5))
-img.paste(near, (0, 0), mask)
+near_side = y > hole[1] - 0.6 * b
+cover = Image.fromarray((in_torus & near_side & ~in_hole).astype(np.uint8) * 255).filter(ImageFilter.GaussianBlur(1.5))
 
-# macOS icon grid: an 824/1024 rounded square
+# Built on a transparent layer, so the same drawing serves the icon and the logo. The glow is
+# light on black, so its opacity is its brightest channel and its colour that divided out:
+# laid over black it is the TORAX glow again.
+rgb = np.asarray(near, dtype=float)
+opacity = rgb.max(axis=2)
+opacity[opacity < 16] = 0  # noise in the TORAX logo's grey, invisible on black but not on white
+colour = np.where(opacity[..., None] > 0, rgb / np.maximum(opacity, 1)[..., None] * 255, 0)
+torus_layer = Image.fromarray(np.dstack([colour, opacity]).astype(np.uint8), "RGBA")
+donut_layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+donut_layer.paste(donut, donut_xy, donut)
+# Where the near side covers the doughnut, erase the doughnut so the torus shows there as it does
+# everywhere else, on any background
+donut_rgba = np.asarray(donut_layer).copy()
+donut_rgba[..., 3] = (donut_rgba[..., 3] * (1 - np.asarray(cover) / 255)).astype(np.uint8)
+layer = Image.alpha_composite(torus_layer, Image.fromarray(donut_rgba, "RGBA"))
+
+# Centre and size by the visible drawing, not its faint outer glow
+alpha = np.asarray(layer)[..., 3]
+ys, xs = np.nonzero(alpha > 30)
+centre = ((xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2)
+extent = max(xs.max() - xs.min(), ys.max() - ys.min())
+
+# Icon: macOS grid, an 824/1024 rounded square, with the drawing across 88% of it
+inner = SIZE - 400
+f = 0.88 * inner / extent
+scaled = layer.resize((round(SIZE * f), round(SIZE * f)), Image.LANCZOS)
+img = Image.new("RGBA", (SIZE, SIZE), BACKGROUND + (255,))
+img.paste(scaled, (round(SIZE / 2 - centre[0] * f), round(SIZE / 2 - centre[1] * f)), scaled)
 mask = Image.new("L", (SIZE, SIZE), 0)
 ImageDraw.Draw(mask).rounded_rectangle([200, 200, SIZE - 200, SIZE - 200], radius=370, fill=255)
 icon = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-icon.paste(img, (0, 0), mask)
+icon.paste(img.convert("RGB"), (0, 0), mask)
 icon = icon.resize((SIZE // 2, SIZE // 2), Image.LANCZOS)
 icon.save(ASSETS / "icon.png")
 icon.crop((100, 100, 924, 924)).save(ASSETS / "favicon.ico", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-print("wrote", ASSETS / "icon.png", "and favicon.ico")
+
+# Logo: a square around the drawing's centre, the drawing across 96% of it
+half = extent / 0.96 / 2
+logo = layer.crop((round(centre[0] - half), round(centre[1] - half), round(centre[0] + half), round(centre[1] + half)))
+logo.resize((512, 512), Image.LANCZOS).save(ASSETS / "logo.png")
+logo.resize((128, 128), Image.LANCZOS).save(ASSETS / "logo_128.png")  # Slack's emoji size
+print("wrote icon.png, favicon.ico, logo.png and logo_128.png in", ASSETS)
