@@ -1861,6 +1861,7 @@ name = "toktox-gui"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "contourpy" },
     { name = "dash" },
     { name = "netcdf4" },
     { name = "numpy" },
@@ -1878,6 +1879,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "contourpy" },
     { name = "dash", specifier = ">=4.4" },
     { name = "netcdf4" },
     { name = "numpy" },

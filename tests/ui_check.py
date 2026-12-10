@@ -47,8 +47,7 @@ with sync_playwright() as p:
     page.wait_for_timeout(1200)
     status = page.inner_text("#status")
     print("after click:", status[:70])
-    t_shown, t_eq = status.split(" s")[0].split("= ")[1], status.split(" at ")[1].split(" s")[0]
-    print("click snapped to an equilibrium:", t_shown == t_eq)
+    print("click snapped to an equilibrium:", "(  0% to 2nd)" in status)
 
     # Play for a while: on a file with full-resolution TORAX profiles it stops between equilibria
     page.click("#play")

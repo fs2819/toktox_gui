@@ -7,8 +7,9 @@ the time-dependent traces by their `meta` tag. They work the same way in a noteb
     equilibrium_figure(run, 40).show()
     traces_figure(run, ["Ip", {"left": ["T"], "right": ["ne|line avg"]}], t=300.0).show()
 
-A plot is a channel key or {"left": [channels], "right": [channels]}; a channel is a key of
-run["traces"] / run["profiles"] (all its series) or "key|series name" (one series).
+A plot is {"left": [channels], "right": [channels]}, or a bare channel for one on the left. A
+channel is "key|series name", one series of run["traces"] / run["profiles"][key], or a bare key
+for all of its series (the Coils tab plots coil families that way).
 """
 import re
 
@@ -113,19 +114,26 @@ def base_layout(fig, theme="light"):
 
 def stacked(right, x_title, theme="light"):
     """Rows sharing one x axis, row r with a right-hand y axis when right[r]; each row's legend
-    sits beside it, at the figure's right edge so that it clears a right axis' labels."""
+    sits beside it, just past the plot, and Plotly widens the right margin to fit it.
+
+    layout.meta["legend_axis"] names the right axis each such legend must clear: its width in
+    pixels is known only once drawn, so the app moves the legend there (assets/scrub.js); here
+    it gets a fixed allowance.
+    """
     right = list(right) or [False]
     n_rows = len(right)
     fig = make_subplots(rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.06 / n_rows ** 0.5,
                         specs=[[{"secondary_y": r}] for r in right])
     base_layout(fig, theme)
-    if any(right):
-        fig.update_layout(margin_r=215)
+    legend_axis = {}
     for row in range(1, n_rows + 1):
         top = fig.get_subplot(row, 1).yaxis.domain[1]
-        fig.update_layout({legend_name(row): dict(x=1.0, xref="container", y=top, xanchor="right", yanchor="top",
+        if right[row - 1]:
+            legend_axis[legend_name(row)] = fig.get_subplot(row, 1, secondary_y=True).yaxis.plotly_name.replace("axis", "")
+        fig.update_layout({legend_name(row): dict(x=1.16 if right[row - 1] else 1.02, y=top, xanchor="left", yanchor="top",
                                                   font=dict(size=10, color=THEMES[theme]["muted"]), tracegroupgap=0,
                                                   itemwidth=30, bgcolor="rgba(0,0,0,0)")})
+    fig.update_layout(margin_r=10, meta={"legend_axis": legend_axis})
     fig.update_xaxes(title_text=x_title, row=n_rows, col=1)
     return fig
 
@@ -155,15 +163,9 @@ def resolve(entries, plot):
 
 
 def expand_plots(entries, plots):
-    """Plots with "coils:*" spread into one plot per coil family, and those showing nothing dropped."""
-    out = []
-    for plot in plots:
-        plot = {"left": [plot]} if isinstance(plot, str) else plot
-        if "coils:*" in (plot.get("left") or []) + (plot.get("right") or []):
-            out += [{"left": [k]} for k in entries if k.startswith("coils:")]
-        elif resolve(entries, plot):
-            out.append(plot)
-    return out
+    """Plots as dicts, without those showing nothing in this run."""
+    plots = [{"left": [plot]} if isinstance(plot, str) else plot for plot in plots]
+    return [plot for plot in plots if resolve(entries, plot)]
 
 
 def plot_styles(entries, picked, theme="light"):
@@ -242,8 +244,18 @@ def add_ref_note(fig, ref, theme="light"):
                        yanchor="top", showarrow=False, font=dict(size=10, color=THEMES[theme]["muted"]), xshift=6, yshift=-18)
 
 
-def profile_x(psiN, x_coord):
-    return np.sqrt(psiN) if x_coord == "rho" else psiN
+X_TITLE = {"psiN": "ψ_N", "rho": "ρ_pol", "rhotor": "ρ_tor"}
+
+
+def profile_x(run, psiN, x_coord, t):
+    """Radial coordinate of psi_N points at time t: psi_N, rho_pol = sqrt(psi_N), or TORAX's
+    normalised rho_tor(psi_N) at its sample nearest t (it moves with time)."""
+    if x_coord == "rho":
+        return np.sqrt(psiN)
+    if x_coord == "rhotor":
+        s = run["profiles"]["rhotor"]["series"][0]
+        return np.interp(psiN, s["psiN"], s["y"][nearest(s["t"], t)])
+    return psiN
 
 
 def decimate_index(n, n_points):
@@ -282,23 +294,22 @@ def profiles_figure(run, plots, t, x_coord="psiN", n_points=None, ref=None, them
     entries = run["profiles"]
     plots = expand_plots(entries, plots)
     rows = [resolve(entries, plot) for plot in plots]
-    fig = stacked([any(side == "right" for side, _, _ in picked) for picked in rows],
-                  "ρ_pol" if x_coord == "rho" else "ψ_N", theme)
+    fig = stacked([any(side == "right" for side, _, _ in picked) for picked in rows], X_TITLE[x_coord], theme)
     for row, picked in enumerate(rows, start=1):
         styles, names = plot_styles(entries, picked, theme)
         on_axis = {"left": [], "right": []}
         for (side, key, k), style, name in zip(picked, styles, names):
-            sources = [("run", k, entries[key]["series"][k], 1.0)]
-            if ref is not None and key in ref["profiles"]:
+            sources = [("run", k, entries[key]["series"][k], 1.0, run)]
+            if ref is not None and key in ref["profiles"] and (x_coord != "rhotor" or "rhotor" in ref["profiles"]):
                 ref_series = ref["profiles"][key]["series"]
                 kr = next((n for n, r in enumerate(ref_series) if r["name"] == entries[key]["series"][k]["name"]), None)
                 if kr is not None:
-                    sources.append(("ref", kr, ref_series[kr], REF_OPACITY))
-            for source, ks, s, opacity in sources:
+                    sources.append(("ref", kr, ref_series[kr], REF_OPACITY, ref))
+            for source, ks, s, opacity, owner in sources:
                 on_axis[side].append(s)
                 cut = decimate_index(len(s["psiN"]), n_points)
                 label = name if source == "run" else f"{name} (ref)"
-                fig.add_trace(go.Scatter(x=profile_x(s["psiN"][cut], x_coord), y=s["y"][nearest(s["t"], t), cut],
+                fig.add_trace(go.Scatter(x=profile_x(owner, s["psiN"][cut], x_coord, t), y=s["y"][nearest(s["t"], t), cut],
                                          name=label, meta=[key, ks, source], legend=legend_name(row), mode="lines",
                                          opacity=opacity, showlegend=source == "run",
                                          line=dict(color=style["color"], dash=style["dash"],
@@ -413,17 +424,22 @@ def equilibrium_figure(run, i, fill=None, layers=("contours", "lcfs", "coils", "
                                  name="LCFS (ref)", hoverinfo="name"))
     lr, lz = run["lcfs"][i]
     fig.add_trace(go.Scatter(x=list(lr) + list(lr[:1]), y=list(lz) + list(lz[:1]), meta="lcfs", mode="lines",
-                             line=dict(color=th["red"], width=2), name="LCFS", hoverinfo="name",
+                             line=dict(color=th["red"], width=3), name="LCFS", hoverinfo="name",
                              visible="lcfs" in layers))
+    if run["separatrix"] is not None:
+        fig.add_trace(go.Scatter(x=run["separatrix"]["r"][i], y=run["separatrix"]["z"][i], meta="sep", mode="lines",
+                                 line=dict(color=th["red"], width=1.5), name="ψ_N = 1", hoverinfo="name",
+                                 visible="lcfs" in layers))
     for meta, points, symbol, color, name in (
             ("stg", run["strike_targets"], "circle-open", th["colors"][5], "strike point target"),
-            ("xtg", run["xpoint_targets"], "square-open", th["colors"][6], "X-point target"),
-            ("xpt", run["xpoints"], "x-thin", th["red"], "X-point")):
+            ("xtg", run["xpoint_targets"], "x-thin", th["colors"][6], "X-point target"),
+            ("xpt", run["xpoints"], "square-open", th["red"], "X-point")):
         if points is None:
             continue
         fig.add_trace(go.Scatter(x=points["r"][i], y=points["z"][i], meta=meta, mode="markers", name=name,
-                                 hoverinfo="name", visible="xpoints" in layers,
-                                 marker=dict(symbol=symbol, size=10, color=color, line=dict(width=2, color=color))))
+                                 hoverinfo="name", visible=("xpoints" if meta == "xpt" else "targets") in layers,
+                                 marker=dict(symbol=symbol, size=11 if meta == "xpt" else 9, color=color,
+                                             line=dict(width=2, color=color))))
     fig.add_trace(go.Scatter(x=[run["axis"]["r"][i]], y=[run["axis"]["z"][i]], meta="axis", mode="markers",
                              name="magnetic axis", hoverinfo="name",
                              marker=dict(symbol="cross-thin", size=10, line=dict(width=2, color=th["ink"]))))
@@ -443,10 +459,20 @@ def evolution_figure(run, key, series, t, x_coord="psiN", n_points=200, cursor=T
     entry = run["profiles"][key]
     cut = decimate_index(len(s["psiN"]), n_points)
     z = s["y"][:, cut].T
+    y = profile_x(run, s["psiN"][cut], x_coord, t)
+    if x_coord == "rhotor":
+        # rho_tor(psi_N) moves with time, so each sample is put on one fixed rho_tor grid.
+        y = np.linspace(0, 1, len(cut))
+        regrid = np.full_like(z, np.nan)
+        for k, tk in enumerate(s["t"]):
+            x_k = profile_x(run, s["psiN"][cut], x_coord, tk)
+            if np.isfinite(x_k).all():
+                regrid[:, k] = np.interp(y, x_k, z[:, k], left=np.nan, right=np.nan)
+        z = regrid
     if entry["log"]:
         with np.errstate(divide="ignore", invalid="ignore"):
             z = np.log10(np.where(z > 0, z, np.nan))
-    fig = go.Figure(go.Heatmap(x=s["t"], y=profile_x(s["psiN"][cut], x_coord), z=z, colorscale=THEMES[theme]["sequential"],
+    fig = go.Figure(go.Heatmap(x=s["t"], y=y, z=z, colorscale=THEMES[theme]["sequential"],
                                colorbar=dict(title=("log₁₀ " if entry["log"] else "") + axis_title(entry),
                                              thickness=10),
                                hovertemplate="t = %{x:.2f} s<br>%{y:.3f}<br>%{z:.4g}<extra></extra>"))
@@ -456,7 +482,7 @@ def evolution_figure(run, key, series, t, x_coord="psiN", n_points=200, cursor=T
                       line=dict(color=THEMES[theme]["red"], width=1.5))
     fig.update_layout(margin=dict(l=64, r=20, t=30, b=44), uirevision=f"evo:{key}",
                       title=dict(text=f"{entry['label']} — {s['name']}", x=0.01, font_size=13),
-                      xaxis_title="t [s]", yaxis_title="ρ_pol" if x_coord == "rho" else "ψ_N")
+                      xaxis_title="t [s]", yaxis_title=X_TITLE[x_coord])
     return fig
 
 
@@ -472,13 +498,13 @@ def profile_snapshots_figure(run, key, series, x_coord="psiN", n_times=10, theme
     fig = go.Figure()
     for n, k in enumerate(picks):
         color = ordinal[round(n * (len(ordinal) - 1) / max(len(picks) - 1, 1))]
-        fig.add_trace(go.Scatter(x=profile_x(s["psiN"], x_coord), y=s["y"][k], mode="lines", name=f"{s['t'][k]:.1f} s",
+        fig.add_trace(go.Scatter(x=profile_x(run, s["psiN"], x_coord, s["t"][k]), y=s["y"][k], mode="lines", name=f"{s['t'][k]:.1f} s",
                                  line=dict(color=color, width=1.6),
                                  hovertemplate=f"t = {s['t'][k]:.2f} s: %{{y:.4g}}<extra></extra>"))
     base_layout(fig, theme)
     fig.update_layout(margin=dict(l=64, r=110, t=30, b=44), legend=dict(font=dict(size=10, color=THEMES[theme]["muted"])),
                       title=dict(text=f"{entry['label']} — {s['name']} at {len(picks)} times", x=0.01, font_size=13),
-                      xaxis_title="ρ_pol" if x_coord == "rho" else "ψ_N", yaxis_title=axis_title(entry),
+                      xaxis_title=X_TITLE[x_coord], yaxis_title=axis_title(entry),
                       yaxis_type="log" if entry["log"] else "linear")
     return fig
 
