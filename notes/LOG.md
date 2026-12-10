@@ -88,7 +88,7 @@ The viewer is built in this repo. The main sample is `v3a_baseline_super.nc` (39
   browser.
 - Relabelled groups: Powers [MW], Densities, Temperatures, and others. New groups: Coupling cost,
   ρ_tor, and shape targets.
-- App icon: the OFT sun inside the TORAX torus (scripts/make_icon.py).
+- App icon: the TokaMaker doughnut inside the TORAX torus, whose near side covers it (scripts/make_icon.py).
 
 **Measured in headless Chrome, v3a fine copy (150 equilibria, 1578 play times)**
 - First render takes 3.1 s.
