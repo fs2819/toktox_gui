@@ -4,6 +4,7 @@ Opens the viewer in its own window (pywebview), or with --browser serves it for 
 """
 import argparse
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from . import app as app_module
 
 def main():
     parser = argparse.ArgumentParser(prog="toktox-gui", description="Visualize a TokaMaker+TORAX IMAS .nc run.")
-    parser.add_argument("path", nargs="?", help="run to open (an IMAS netCDF file from tmtx_to_imas)")
+    parser.add_argument("path", nargs="?", help="run to open (an IMAS netCDF file from toktox_imas)")
     parser.add_argument("--browser", action="store_true", help="serve for a browser tab instead of a window")
     parser.add_argument("--port", type=int, default=8050)
     args = parser.parse_args()
@@ -49,7 +50,12 @@ def main():
             if sock.connect_ex(("127.0.0.1", args.port)) == 0:
                 break
         time.sleep(0.05)
-    webview.start()
+    icon = Path(app_module.__file__).parent / "assets/icon.png"
+    if sys.platform == "darwin":  # pywebview's icon= reaches only GTK and Qt; on macOS set the Dock icon directly
+        import AppKit
+        AppKit.NSApplication.sharedApplication().setApplicationIconImage_(
+            AppKit.NSImage.alloc().initWithContentsOfFile_(str(icon)))
+    webview.start(icon=str(icon))
 
 
 if __name__ == "__main__":

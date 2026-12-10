@@ -95,3 +95,12 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--tt-accent); }
 .dash-filter input { color: var(--tt-ink) !important; }
 .previous-next-container, .page-number { color: var(--tt-ink); }
 .previous-next-container button { background: var(--tt-panel); color: var(--tt-ink); border-color: var(--tt-input-line); }
+
+/* Plot editor above the trace and profile plots */
+.tt-editor { font-size: 11.5px; padding: 0 2px 2px; flex: 0 0 auto; }
+.tt-editor > summary { cursor: pointer; color: var(--tt-muted); padding: 2px; user-select: none; }
+.tt-editor[open] { max-height: 45vh; overflow-y: auto; border-bottom: 1px solid var(--tt-line); }
+.tt-editor-row { display: grid; grid-template-columns: 16px 1fr 1fr 26px; gap: 4px; align-items: start; margin: 2px 0; }
+.tt-editor-n { color: var(--tt-muted); padding-top: 7px; text-align: right; }
+.tt-editor-buttons { display: flex; gap: 6px; margin: 4px 0 2px 20px; }
+.tt-btn--icon { padding: 4px 6px; }

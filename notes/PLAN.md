@@ -1,22 +1,22 @@
 # toktox_gui plan
 
 Local app to visualize TokaMaker+TORAX (toktox) runs from the IMAS netCDF file written by
-`tmtx_to_imas.py`. Phase 2 (later): set up and launch runs from the same app.
+`toktox_imas.py`. Phase 2 (later): set up and launch runs from the same app.
 
 ## What exists (surveyed 2026-10-01)
 
-**Writer.** `~/fsheehan_drive/02_areas/Columbia/02_Columbia_areas/TokaMaker_TORAX/tmtx_to_imas/tmtx_to_imas.py`.
+**Writer.** `~/github/toktox_imas/toktox_imas.py`.
 Standalone, not in OFT: no copy of `pulse_design.py` (fork, upstream, installed venv) contains IMAS
 code. Uses imas-python 2.1.0, Data Dictionary 4.1.1, netCDF backend. Called by hand after `fly()`:
-`save_tmtx_imas(tmtx, "run.nc")`.
+`save_toktox_imas(tmtx, "run.nc")`.
 
 **Example files** (the test set):
 
 | file | date | IDSs | eq slices | 2-D ψ, wall, coil geometry |
 |---|---|---|---|---|
-| `tmtx_to_imas/trial_30_remake_nc_output.nc` (34 MB) | Sep 2 | equilibrium, core_profiles, core_transport, pf_active, wall, summary | 98 (slice 95 failed) | yes |
+| `toktox_imas/trial_30_remake_nc_output.nc` (34 MB) | Sep 2 | equilibrium, core_profiles, core_transport, pf_active, wall, summary | 98 (slice 95 failed) | yes |
 | `Scenarios-Control/ARC/ARC_TMTX/arc_v4c_from_toktox_975s_*/arc_v4c_from_toktox_975s.nc` (18 MB) | Aug 18 | same, no wall | 73 | no |
-| `tmtx_to_imas/v3a_open_rampup_50s.nc` (12 MB) | Aug 24 | same, no wall | 50 | no |
+| `toktox_imas/v3a_open_rampup_50s.nc` (12 MB) | Aug 24 | same, no wall | 50 | no |
 
 Two of three files predate the 2-D maps, so the viewer must work without them.
 

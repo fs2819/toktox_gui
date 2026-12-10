@@ -3,19 +3,25 @@
 Python reads the file (reader.py) and builds the figures (figures.py) whenever the user picks
 something new to show. The whole run is also sent to the browser once as a compact payload,
 so moving through time happens in assets/scrub.js without a round trip to Python.
+
+Time is an index into the play timeline (play_times): every TokaMaker slice and every
+full-resolution TORAX profile time. The equilibrium shown is the slice nearest that time.
+Playing and shift-hovering move through the whole timeline; clicking a plot, the arrow keys and
+◀ ▶ land on equilibrium slices.
 """
 import base64
 import json
+import re
 import traceback
 import uuid
 from pathlib import Path
 
 import dash
 import numpy as np
-from dash import ClientsideFunction, Input, Output, State, dash_table, dcc, html
+from dash import ALL, ClientsideFunction, Input, Output, State, dash_table, dcc, html
 
-from . import figures
-from .reader import load_run, value_at
+from . import default_plots, figures
+from .reader import load_run
 
 N_PROF = 200      # points per profile sent to the browser and drawn
 N_OUTLINE = 400   # points per LCFS outline sent to the browser
@@ -43,8 +49,9 @@ def jlist(a):
     return [float(v) if np.isfinite(v) else None for v in np.asarray(a, dtype=float)]
 
 
-def nearest_slice(run, t):
-    return int(np.argmin(np.abs(run["t"] - t)))
+def play_times(run):
+    """The play timeline: every TokaMaker slice and every full-resolution TORAX profile time."""
+    return run["t"] if run["t_fine"] is None else np.union1d(run["t"], run["t_fine"])
 
 
 def browser_payload(run, lite=False):
@@ -65,9 +72,12 @@ def browser_payload(run, lite=False):
             k = figures.decimate_index(len(r), N_OUTLINE)
             lcfs_r[i, :len(k)], lcfs_z[i, :len(k)] = r[k], z[k]
             lcfs_r[i, len(k)], lcfs_z[i, len(k)] = r[0], z[0]
+    tp = play_times(run)
     payload = {
         "uid": f"{run['path']}:{Path(run['path']).stat().st_mtime}",
         "nt": nt, "t": jlist(run["t"]), "failed": [bool(f) for f in run["failed"]],
+        # play timeline, and where on it each slice sits
+        "tp": jlist(tp), "p_tm": [int(k) for k in np.searchsorted(tp, run["t"])],
         "n_lcfs": n_l, "lcfs_r": b64(lcfs_r), "lcfs_z": b64(lcfs_z),
         "axis_r": jlist(run["axis"]["r"]), "axis_z": jlist(run["axis"]["z"]),
         "maps": None, "points": {}, "coils": None,
@@ -89,27 +99,55 @@ def browser_payload(run, lite=False):
         coils = run["coils"]
         payload["coils"] = {"names": coils["names"], "unit": coils["unit"], "current": b64(coils["current"]),
                             "clim": float(np.nanmax(np.abs(coils["current"])))}
-    # Status strip: TokaMaker values on the slice, TORAX values interpolated to the slice time.
+    # Status strip at each play time: TokaMaker values on the slice shown, TORAX values
+    # interpolated to the time itself.
+    i_tm = np.abs(tp[:, None] - run["t"][None, :]).argmin(axis=1)
     rows = [("Ip", "Ip", "TM", 2, "MA"), ("q95", "q95", "TM", 2, ""), ("β_N", "betaN", "TM", 2, ""),
             ("l_i", "li", "TM", 3, ""), ("κ", "shape", "κ", 2, ""), ("δ", "shape", "δ", 2, ""),
             ("Q", "Q", "TX", 2, ""), ("P_α", "P", "alpha", 0, "MW"), ("H98", "H98", "TX", 2, ""),
             ("f_GW", "fGW", "TX", 2, ""), ("n_e,line", "ne", "line avg", 2, "e20"), ("T_e0", "T", "T_e core", 1, "keV")]
-    payload["status"] = [{"label": label, "digits": digits, "unit": unit,
-                          "v": jlist([value_at(run, key, series, t) for t in run["t"]])}
-                         for label, key, series, digits, unit in rows if key in run["traces"]]
+    payload["status"] = []
+    for label, key, name, digits, unit in rows:
+        s = next((s for s in run["traces"].get(key, {"series": []})["series"] if s["name"] == name), None)
+        if s is None:
+            continue
+        ok = np.isfinite(s["y"])
+        v = s["y"][i_tm] if s["tm"] else np.interp(tp, s["t"][ok], s["y"][ok], left=np.nan, right=np.nan)
+        payload["status"].append({"label": label, "digits": digits, "unit": unit, "v": jlist(v)})
     return payload
 
 
 def profile_payload(run, keys):
-    """Every slice of the chosen profiles, at the N_PROF points the profile figure draws."""
+    """Every sample of the chosen profiles, with its times, at the N_PROF points the profile figure draws."""
     out = {}
     for key in keys:
         if key in run["profiles"]:
             out[key] = []
             for s in run["profiles"][key]["series"]:
                 cut = figures.decimate_index(len(s["psiN"]), N_PROF)
-                out[key].append({"n": len(cut), "y": b64(s["y"][:, cut])})
+                out[key].append({"n": len(cut), "t": jlist(s["t"]), "y": b64(s["y"][:, cut])})
     return out
+
+
+def plotted_keys(entries, plots):
+    return sorted({key for plot in figures.expand_plots(entries, plots) for _, key, _ in figures.resolve(entries, plot)})
+
+
+def channel_options(run, which):
+    """Plot-editor options: each group, then its series one by one; raw file variables last."""
+    entries = run["traces"] if which == "trace" else run["profiles"]
+    options = []
+    if any(k.startswith("coils:") for k in entries):
+        options.append({"label": "all coil families, one plot each", "value": "coils:*"})
+    for key, e in entries.items():
+        if e.get("raw") or key.startswith("coil:"):
+            continue
+        options.append({"label": figures.axis_title(e), "value": key})
+        if len(e["series"]) > 1:
+            options += [{"label": f"{figures.axis_title(e)} › {s['name']}", "value": f"{key}|{s['name']}"}
+                        for s in e["series"]]
+    options += [{"label": f"⋯ {figures.axis_title(e)}", "value": k} for k, e in entries.items() if e.get("raw")]
+    return options
 
 
 def trace_options(run, which):
@@ -142,8 +180,6 @@ COLUMN = {"display": "flex", "flexDirection": "column", "minHeight": 0, "minWidt
 CONTROL_ROW = {"display": "flex", "gap": "10px", "alignItems": "center", "flexWrap": "wrap",
                "padding": "2px 4px", "fontSize": "12px"}
 
-DEFAULT_TRACES = ["Ip", "P", "psi", "flux"]
-DEFAULT_PROFILES = ["q", "T", "n", "j", "p"]
 LAYERS = [("contours", "ψ contours"), ("lcfs", "LCFS"), ("history", "LCFS history"), ("coils", "coils"),
           ("wall", "wall"), ("xpoints", "X-points & targets")]
 
@@ -179,6 +215,31 @@ def register_theme(app):
     app.clientside_callback(ClientsideFunction("toktox", "theme"), Output("theme", "data"), Input("theme-choice", "value"))
 
 
+def plot_editor(which):
+    """Collapsible list of the plots in one column: per plot, the channels on its left and right axes."""
+    return html.Details(className="tt-editor", children=[
+        html.Summary("✎ plots"),
+        html.Div(id=f"{which}-editor"),
+        html.Div(className="tt-editor-buttons", children=[
+            html.Button("+ plot", id=f"{which}-add", className="tt-btn"),
+            html.Button("↺ defaults", id=f"{which}-reset", className="tt-btn",
+                        title="back to default_plots.py"),
+        ]),
+    ])
+
+
+def editor_rows(which, plots, options):
+    return [html.Div(className="tt-editor-row", children=[
+        html.Span(str(n + 1), className="tt-editor-n"),
+        dcc.Dropdown(id={"type": f"{which}-left", "index": n}, options=options, value=plot["left"], multi=True,
+                     placeholder="left axis…", className="tt-pick"),
+        dcc.Dropdown(id={"type": f"{which}-right", "index": n}, options=options, value=plot["right"], multi=True,
+                     placeholder="right axis…", className="tt-pick"),
+        html.Button("✕", id={"type": f"{which}-remove", "index": n}, className="tt-btn tt-btn--icon",
+                    title="remove this plot"),
+    ]) for n, plot in enumerate(plots)]
+
+
 def build_layout(initial_path=None, own_theme=True):
     return html.Div(className="tt-root", children=[
         html.Datalist(id="recent-files", children=[html.Option(value=p) for p in read_recent()]),
@@ -192,10 +253,11 @@ def build_layout(initial_path=None, own_theme=True):
         ]),
         html.Div(className="tt-timebar", children=[
             html.Button("▶ Play", id="play", className="tt-btn tt-btn--primary", style={"width": "78px"}),
-            html.Button("◀", id="prev", className="tt-btn", title="previous slice (←)"),
-            html.Button("▶", id="next", className="tt-btn", title="next slice (→)"),
-            dcc.Dropdown(id="speed", options=[{"label": f"{s}×", "value": int(200 / s)} for s in (0.5, 1, 2, 4)],
-                         value=200, clearable=False, searchable=False, style={"width": "72px"}),
+            html.Button("◀", id="prev", className="tt-btn", title="previous equilibrium (←)"),
+            html.Button("▶", id="next", className="tt-btn", title="next equilibrium (→)"),
+            # 1x plays the whole pulse in about 30 s
+            dcc.Dropdown(id="speed", options=[{"label": f"{s}×", "value": s} for s in (0.5, 1, 2, 4)],
+                         value=1, clearable=False, searchable=False, style={"width": "72px"}),
             html.Div(dcc.Slider(id="tidx", min=0, max=1, step=1, value=0, updatemode="drag"),
                      style={"flex": 1, "minWidth": 0}),
         ]),
@@ -217,19 +279,18 @@ def build_layout(initial_path=None, own_theme=True):
                 dcc.Graph(id="eq-graph", className="tt-graph", config=GRAPH_CONFIG),
             ]),
             html.Div(style=COLUMN, children=[
-                dcc.Dropdown(id="trace-pick", multi=True, placeholder="add time traces…", className="tt-pick"),
+                plot_editor("trace"),
                 dcc.Graph(id="traces", className="tt-graph", config=GRAPH_CONFIG),
-                html.Div("click a trace to jump · hold shift and hover to scrub · ← → step",
+                html.Div("click a trace to jump to an equilibrium · hold shift and hover to scrub · ← → step",
                          className="tt-hint"),
             ]),
             html.Div(style=COLUMN, children=[
-                html.Div(style={"display": "flex", "gap": "8px", "alignItems": "center"}, children=[
-                    dcc.Dropdown(id="prof-pick", multi=True, placeholder="add profiles…", className="tt-pick",
-                                 style={"flex": 1}),
+                html.Div(style={"display": "flex", "gap": "8px", "alignItems": "flex-start"}, children=[
+                    html.Div(plot_editor("prof"), style={"flex": 1, "minWidth": 0}),
                     dcc.RadioItems(id="prof-x", options=[{"label": "ψ_N", "value": "psiN"},
                                                          {"label": "ρ_pol", "value": "rho"}],
                                    value="psiN", inline=True, persistence=True, persistence_type="local",
-                                   inputStyle={"marginRight": "3px"}, style={"fontSize": "12px"}),
+                                   inputStyle={"marginRight": "3px"}, style={"fontSize": "12px", "paddingTop": "2px"}),
                 ]),
                 dcc.Graph(id="profiles", className="tt-graph", config=GRAPH_CONFIG),
             ]),
@@ -256,6 +317,8 @@ def build_layout(initial_path=None, own_theme=True):
         # What was picked last time, so the next file opens on the same view. Dash's own dropdown
         # persistence fights with options that arrive after the value, so it is not used here.
         dcc.Store(id="picks", storage_type="local"),
+        dcc.Store(id="trace-plots", storage_type="local"),
+        dcc.Store(id="prof-plots", storage_type="local"),
         dcc.Store(id="run-path", data=initial_path),
         dcc.Store(id="ref-path"),
         dcc.Store(id="run-data"),
@@ -265,7 +328,7 @@ def build_layout(initial_path=None, own_theme=True):
         dcc.Store(id="eq-base"), dcc.Store(id="trace-base"), dcc.Store(id="prof-base"),
         dcc.Store(id="evo-base"), dcc.Store(id="lcfs-base"), dcc.Store(id="coilbar-base"),
         dcc.Store(id="coiltrace-base"),
-        dcc.Interval(id="tick", interval=200, disabled=True),
+        dcc.Interval(id="tick", interval=100, disabled=True),
     ])
 
 
@@ -336,46 +399,41 @@ def register_callbacks(app):
         recent = [html.Option(value=p) for p in read_recent()]
         if run is None:
             return None, 1, {}, 0, dash.no_update, recent, html.Div("No file open.", className="tt-empty")
-        nt = len(run["t"])
-        marks = {int(k): f"{run['t'][k]:.0f}" for k in np.linspace(0, nt - 1, 10).round().astype(int)}
-        return (browser_payload(run), nt - 1, marks, min(i or 0, nt - 1), path, recent, file_page(run))
+        tp = play_times(run)
+        marks = {int(k): f"{tp[k]:.0f}" for k in np.linspace(0, len(tp) - 1, 10).round().astype(int)}
+        return (browser_payload(run), len(tp) - 1, marks, min(i or 0, len(tp) - 1), path, recent, file_page(run))
 
     @app.callback(Output("ref-data", "data"), Input("ref-path", "data"))
     def ref_opened(path):
         ref = get_run(path)
         return None if ref is None else browser_payload(ref, lite=True)
 
-    @app.callback(Output("trace-pick", "options"), Output("trace-pick", "value"),
-                  Output("prof-pick", "options"), Output("prof-pick", "value"),
-                  Output("coil-pick", "options"), Output("coil-pick", "value"),
+    @app.callback(Output("coil-pick", "options"), Output("coil-pick", "value"),
                   Output("evo-key", "options"), Output("evo-key", "value"),
                   Input("run-path", "data"), State("picks", "data"))
     def options(path, picks):
         """Options for this file, with the last selection kept where the file has it."""
         run = get_run(path)
         if run is None:
-            return [], dash.no_update, [], dash.no_update, [], dash.no_update, [], dash.no_update
+            return [], dash.no_update, [], dash.no_update
         picks = picks or {}
-
-        def keep(value, opts, default):
-            keys = [o["value"] for o in opts]
-            return [k for k in (value or []) if k in keys] or [k for k in default if k in keys]
-
-        traces, profiles, coils = trace_options(run, "traces"), trace_options(run, "profiles"), trace_options(run, "coils")
-        coil_default = [o["value"] for o in coils if o["value"].startswith("coils:")]
+        profiles, coils = trace_options(run, "profiles"), trace_options(run, "coils")
+        keys = [o["value"] for o in coils]
+        coil_default = [k for k in keys if k.startswith("coils:")]
         evo = picks.get("evo")
         evo = evo if evo in run["profiles"] else "T" if "T" in run["profiles"] else next(iter(run["profiles"]))
-        return (traces, keep(picks.get("traces"), traces, DEFAULT_TRACES + coil_default), profiles,
-                keep(picks.get("profiles"), profiles, DEFAULT_PROFILES), coils,
-                keep(picks.get("coils"), coils, coil_default), profiles, evo)
+        return (coils, [k for k in (picks.get("coils") or []) if k in keys] or coil_default, profiles, evo)
 
-    @app.callback(Output("picks", "data"), Input("trace-pick", "value"), Input("prof-pick", "value"),
-                  Input("coil-pick", "value"), Input("evo-key", "value"), State("trace-pick", "options"),
-                  State("picks", "data"), prevent_initial_call=True)
-    def remember_picks(traces, profiles, coils, evo, trace_options_now, picks):
-        if not trace_options_now:  # nothing loaded yet: an empty picker here is not a choice
+    @app.callback(Output("picks", "data"), Input("coil-pick", "value"), Input("evo-key", "value"),
+                  State("coil-pick", "options"), State("picks", "data"), prevent_initial_call=True)
+    def remember_picks(coils, evo, coil_options_now, picks):
+        if not coil_options_now:  # nothing loaded yet: an empty picker here is not a choice
             return dash.no_update
-        return {**(picks or {}), "traces": traces, "profiles": profiles, "coils": coils, "evo": evo}
+        return {**(picks or {}), "coils": coils, "evo": evo}
+
+    # ── Plot editors: what each trace and profile plot shows, on which axis ─────────────────
+    for which, default in (("trace", default_plots.TRACE_PLOTS), ("prof", default_plots.PROFILE_PLOTS)):
+        register_plot_editor(app, which, default)
 
     # ── Figures, rebuilt only when the selection or the file changes ─────────────────────────
     @app.callback(Output("eq-base", "data"), Output("lcfs-base", "data"), Output("coilbar-base", "data"),
@@ -388,37 +446,40 @@ def register_callbacks(app):
         bars = figures.coil_bars_figure(run, 0, theme) if run["coils"] is not None else None
         return eq.to_dict(), figures.lcfs_evolution_figure(run, 0, theme=theme).to_dict(), bars and bars.to_dict()
 
-    @app.callback(Output("trace-base", "data"), Input("trace-pick", "value"), Input("run-path", "data"),
+    def time_at(run, p):
+        tp = play_times(run)
+        return float(tp[min(p or 0, len(tp) - 1)])
+
+    @app.callback(Output("trace-base", "data"), Input("trace-plots", "data"), Input("run-path", "data"),
                   Input("ref-path", "data"), Input("theme", "data"), State("tidx", "value"))
-    def trace_figure(keys, path, ref_path, theme, i):
+    def trace_figure(plots, path, ref_path, theme, p):
         run = get_run(path)
-        if run is None:
+        if run is None or plots is None:
             return None
-        return figures.traces_figure(run, keys or [], min(i or 0, len(run["t"]) - 1), ref=get_run(ref_path),
+        return figures.traces_figure(run, plots, time_at(run, p), ref=get_run(ref_path),
                                      cursor=False, theme=theme).to_dict()
 
     @app.callback(Output("coiltrace-base", "data"), Input("coil-pick", "value"), Input("run-path", "data"),
                   Input("ref-path", "data"), Input("theme", "data"), State("tidx", "value"))
-    def coil_trace_figure(keys, path, ref_path, theme, i):
+    def coil_trace_figure(keys, path, ref_path, theme, p):
         run = get_run(path)
         if run is None:
             return None
-        return figures.traces_figure(run, keys or [], min(i or 0, len(run["t"]) - 1), ref=get_run(ref_path),
+        return figures.traces_figure(run, keys or [], time_at(run, p), ref=get_run(ref_path),
                                      cursor=False, theme=theme).to_dict()
 
-    @app.callback(Output("prof-base", "data"), Output("prof-data", "data"), Input("prof-pick", "value"),
+    @app.callback(Output("prof-base", "data"), Output("prof-data", "data"), Input("prof-plots", "data"),
                   Input("prof-x", "value"), Input("run-path", "data"), Input("ref-path", "data"),
                   Input("theme", "data"), State("tidx", "value"))
-    def profile_figure(keys, x_coord, path, ref_path, theme, i):
+    def profile_figure(plots, x_coord, path, ref_path, theme, p):
         run, ref = get_run(path), get_run(ref_path)
-        if run is None:
+        if run is None or plots is None:
             return None, None
-        keys = keys or []
-        i = min(i or 0, len(run["t"]) - 1)
-        i_ref = nearest_slice(ref, run["t"][i]) if ref is not None else None
+        keys = plotted_keys(run["profiles"], plots)
         data = {"uid": uuid.uuid4().hex, "run": profile_payload(run, keys),
                 "ref": profile_payload(ref, keys) if ref is not None else {}}
-        return figures.profiles_figure(run, keys, i, x_coord, N_PROF, ref=ref, i_ref=i_ref, theme=theme).to_dict(), data
+        return (figures.profiles_figure(run, plots, time_at(run, p), x_coord, N_PROF, ref=ref, theme=theme).to_dict(),
+                data)
 
     @app.callback(Output("fill-data", "data"), Input("fill", "value"), Input("run-path", "data"))
     def fill_maps(fill, path):
@@ -438,13 +499,13 @@ def register_callbacks(app):
     @app.callback(Output("evo-base", "data"), Output("evo-snapshots", "figure"),
                   Input("evo-key", "value"), Input("evo-series", "value"), Input("prof-x", "value"),
                   Input("run-path", "data"), Input("theme", "data"), State("tidx", "value"))
-    def evo_figures(key, series, x_coord, path, theme, i):
+    def evo_figures(key, series, x_coord, path, theme, p):
         run = get_run(path)
         if run is None or key not in run["profiles"] or series is None:
             return None, {}
         series = min(series, len(run["profiles"][key]["series"]) - 1)
-        i = min(i or 0, len(run["t"]) - 1)
-        return (figures.evolution_figure(run, key, series, i, x_coord, N_PROF, cursor=False, theme=theme).to_dict(),
+        return (figures.evolution_figure(run, key, series, time_at(run, p), x_coord, N_PROF, cursor=False,
+                                         theme=theme).to_dict(),
                 figures.profile_snapshots_figure(run, key, series, x_coord, theme=theme))
 
     # ── Time: everything below runs in the browser (assets/scrub.js) ────────────────────────
@@ -462,7 +523,7 @@ def register_callbacks(app):
         ClientsideFunction("toktox", "step"), Output("tidx", "value", allow_duplicate=True),
         Input("tick", "n_intervals"), Input("traces", "clickData"), Input("coil-traces", "clickData"),
         Input("evo-map", "clickData"), Input("prev", "n_clicks"), Input("next", "n_clicks"),
-        State("tidx", "value"), State("run-data", "data"), prevent_initial_call=True)
+        State("tidx", "value"), State("run-data", "data"), State("speed", "value"), prevent_initial_call=True)
     app.clientside_callback(
         ClientsideFunction("toktox", "play"), Output("tick", "disabled"), Output("play", "children"),
         Input("play", "n_clicks"), State("tick", "disabled"), prevent_initial_call=True)
@@ -470,27 +531,81 @@ def register_callbacks(app):
         ClientsideFunction("toktox", "pages"),
         Output("page-pulse", "style"), Output("page-evolution", "style"), Output("page-coils", "style"),
         Output("page-file", "style"), Input("tab", "value"))
-    app.clientside_callback("function (ms) { return ms; }", Output("tick", "interval"), Input("speed", "value"))
+
+
+def register_plot_editor(app, which, default):
+    """Callbacks of one plot editor; its plots live in the "<which>-plots" store, kept in the browser."""
+
+    @app.callback(Output(f"{which}-editor", "children"), Output(f"{which}-plots", "data"),
+                  Input("run-path", "data"), Input(f"{which}-add", "n_clicks"), Input(f"{which}-reset", "n_clicks"),
+                  Input({"type": f"{which}-remove", "index": ALL}, "n_clicks"), State(f"{which}-plots", "data"))
+    def render(path, _add, _reset, _remove, plots):
+        """Rebuild the editor's rows: on a new file, a plot added or removed, or a reset."""
+        run = get_run(path)
+        if run is None:
+            return [], dash.no_update
+        trigger = dash.ctx.triggered_id
+        if isinstance(trigger, dict) and not dash.ctx.triggered[0]["value"]:
+            return dash.no_update, dash.no_update  # a remove button just drawn, not clicked
+        options = channel_options(run, which)
+        valid = {o["value"] for o in options}
+
+        def keep(plots):
+            return [{side: [c for c in (plot.get(side) or []) if c in valid] for side in ("left", "right")}
+                    for plot in plots]
+
+        plots = plots or default
+        if trigger == f"{which}-reset":
+            plots = default
+        elif trigger == f"{which}-add":
+            plots = plots + [{"left": [], "right": []}]
+        elif isinstance(trigger, dict):
+            plots = [plot for n, plot in enumerate(plots) if n != trigger["index"]]
+        plots = keep(plots)
+        if not any(plot["left"] or plot["right"] for plot in plots) and trigger != f"{which}-add":
+            plots = keep(default)
+        return editor_rows(which, plots, options), plots
+
+    @app.callback(Output(f"{which}-plots", "data", allow_duplicate=True),
+                  Input({"type": f"{which}-left", "index": ALL}, "value"),
+                  Input({"type": f"{which}-right", "index": ALL}, "value"),
+                  State(f"{which}-plots", "data"), prevent_initial_call=True)
+    def edited(left, right, plots):
+        new = [{"left": lv or [], "right": rv or []} for lv, rv in zip(left, right)]
+        return dash.no_update if new == plots else new
 
 
 def file_page(run):
     """Metadata and an inventory of every numeric variable in the file."""
-    t, ts = run["t"], run["t_summary"]
+    t, ts, tf = run["t"], run["t_summary"], run["t_fine"]
     failed = np.flatnonzero(run["failed"])
+    if run["failed_from_file"]:
+        found_via = "equilibrium convergence.result in the file"
+    elif run["failed_from_log"].any():
+        found_via = "run log beside the file"
+    else:
+        found_via = "Ip = 0 or missing in the file (no run log beside it)"
+    config = re.search(r"<!\[CDATA\[(.*)\]\]>", run["code"]["parameters"], re.S)
     facts = [
         ("file", run["path"]), ("comment", run["comment"]), ("provider", run["provider"]),
         ("created", run["created"]), ("Data Dictionary", run["dd_version"]), ("IDSs", ", ".join(run["ids"])),
         ("equilibrium slices", f"{len(t)} from {t[0]:.2f} to {t[-1]:.2f} s"),
         ("summary samples", f"{len(ts)} from {ts[0]:.2f} to {ts[-1]:.2f} s" if ts is not None else "none"),
+        ("TORAX profile samples", f"{len(tf)} from {tf[0]:.2f} to {tf[-1]:.2f} s (core_profiles occurrence 1)"
+         if tf is not None else "TokaMaker slices only (older file)"),
         ("failed G-S solves", ", ".join(f"{k} (t = {t[k]:.2f} s)" for k in failed) or "none"),
-        ("failures found via", "run log beside the file" if run["failed_from_log"].any()
-         else "Ip = 0 in the file (no run log beside it)"),
+        ("failures found via", found_via),
+        ("OFT commit", run["code"]["commit"] or "not recorded"),
         ("2-D maps", "yes" if run["maps"] is not None else "no (older file)"),
         ("wall", "yes" if run["wall"] is not None else "no (older file)"),
         ("coil currents", run["coils"]["unit"] if run["coils"] is not None else "none"),
     ]
     return html.Div(className="tt-filepage", children=[
         html.Table(className="tt-facts", children=[html.Tr([html.Th(k), html.Td(v)]) for k, v in facts]),
+        html.Details([html.Summary("run config (tmtx_dict, torax_dict)"),
+                      html.Pre(config.group(1), style={"fontSize": "11px", "background": "var(--tt-code-bg)",
+                                                       "padding": "6px", "overflowX": "auto"})])
+        if config else html.Div(),
         html.H4(f"Variables ({len(run['inventory'])})"),
         dash_table.DataTable(
             data=run["inventory"], columns=[{"name": c, "id": c} for c in ("ids", "path", "units", "dims", "shape")],

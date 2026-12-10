@@ -70,3 +70,27 @@ The viewer is built in this repo. The main sample is `v3a_baseline_super.nc` (39
 - **Fixed: Dash dropdown persistence.** It restored an empty selection over the defaults, so
   the trace and profile pickers showed nothing while traces were drawn. A `picks` store in
   localStorage replaces it.
+
+## 2026-12-10: full-resolution TORAX playback, configurable plots, writer fixes
+**Writer (toktox_imas.py, now editable here)**
+- core_profiles occurrence 1 holds TORAX profiles at every TORAX output time; occurrence 0 stays
+  on the TokaMaker slices.
+- New non-IMAS `tmtx` group: diagnostics, the coil-bound tunnel, shape targets, coupling cost.
+- NaN for missing values, convergence status per slice, configured coil limits, `code` info
+  with the run config, filled rho_tor. OFT_CHANGES.md marks which items this closes.
+
+**Viewer**
+- Time is an index into the play timeline (all TM slices ∪ all TORAX times). Playing and
+  shift-hover move through it finely; clicks, ←/→ and ◀ ▶ land on equilibria. Each profile
+  series is drawn at its own nearest sample; the equilibrium is the nearest slice.
+- Plots are specs, `{"left": [...], "right": [...]}`, with channels `key` or `key|series`.
+  Defaults come from `toktox_gui/default_plots.py`; the "✎ plots" editor changes them per
+  browser.
+- Relabelled groups: Powers [MW], Densities, Temperatures, and others. New groups: Coupling cost,
+  ρ_tor, and shape targets.
+- App icon: the OFT sun inside the TORAX torus (scripts/make_icon.py).
+
+**Measured in headless Chrome, v3a fine copy (150 equilibria, 1578 play times)**
+- First render takes 3.1 s.
+- A step takes 60 ms median.
+- No console errors.

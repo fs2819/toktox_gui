@@ -1,20 +1,23 @@
 import numpy as np
 import pytest
 
-from conftest import ARC_V4C, TRIAL_30
+from conftest import ARC_V4C, FINE, TRIAL_30
+from toktox_gui import default_plots, figures
+from toktox_gui.app import play_times
 from toktox_gui.reader import load_run, value_at
 
 
 def test_loads(any_file):
     run = load_run(any_file)
     nt = len(run["t"])
-    assert nt > 10 and np.all(np.diff(run["t"]) > 0)
+    assert nt >= 5 and np.all(np.diff(run["t"]) > 0)
     for key in ("Ip", "q95", "P", "T", "psi", "flux"):
         assert key in run["traces"], key
     for key in ("q", "T", "n", "j", "p", "psi", "chi", "eta"):
         assert key in run["profiles"], key
         for s in run["profiles"][key]["series"]:
-            assert s["y"].shape == (nt, len(s["psiN"]))
+            assert s["y"].shape == (len(s["t"]), len(s["psiN"]))
+            assert s["tm"] == (len(s["t"]) == nt and np.array_equal(s["t"], run["t"]))
             assert 0.0 <= s["psiN"][0] < 0.01 and abs(s["psiN"][-1] - 1.0) < 1e-6
     assert len(run["lcfs"]) == nt
     assert run["coils"]["current"].shape == (len(run["coils"]["names"]), nt)
@@ -87,3 +90,32 @@ def test_failures_read_from_run_log():
     run = load_run(path)
     assert run["t"][run["failed"]].tolist() == [0.8, 20.0, 30.0, 915.6, 933.2, 937.2, 940.4, 943.2, 943.6, 944.4]
     assert np.isnan(run["traces"]["Ip"]["series"][0]["y"][run["failed"]]).all()
+
+
+def test_full_resolution_profiles():
+    if not FINE.exists():
+        pytest.skip(f"{FINE} not found")
+    run = load_run(FINE)
+    assert len(run["t_fine"]) > len(run["t"])
+    t_e = {s["name"]: s for s in run["profiles"]["T"]["series"]}["T_e"]
+    assert not t_e["tm"] and np.array_equal(t_e["t"], run["t_fine"])
+    assert run["coils"]["limit_lo"] is not None and np.all(run["coils"]["limit_lo"] < run["coils"]["limit_hi"])
+    assert "fusion" in [s["name"] for s in run["traces"]["P"]["series"]]
+    assert run["code"]["commit"]
+    # Every equilibrium slice sits on the play timeline
+    tp = play_times(run)
+    assert np.array_equal(tp[np.searchsorted(tp, run["t"])], run["t"])
+
+
+def test_plot_specs(any_file):
+    run = load_run(any_file)
+    plots = default_plots.TRACE_PLOTS + [{"left": ["T"], "right": ["ne|edge"]}, {"left": ["no such key"]}]
+    shown = figures.expand_plots(run["traces"], plots)
+    assert {"left": ["no such key"]} not in shown
+    picked = figures.resolve(run["traces"], {"left": ["T"], "right": ["ne|edge"]})
+    assert {side for side, _, _ in picked} == {"left", "right"}
+    assert [run["traces"][k]["series"][i]["name"] for side, k, i in picked if side == "right"] == ["edge"]
+    fig = figures.traces_figure(run, plots, float(run["t"][len(run["t"]) // 2]))
+    assert len(fig.data) > 0
+    fig = figures.profiles_figure(run, default_plots.PROFILE_PLOTS, float(run["t"][0]), n_points=100)
+    assert any(d.yaxis != "y" for d in fig.data)

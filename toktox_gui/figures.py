@@ -1,11 +1,14 @@
-"""Plotly figures of a run (from reader.load_run), each drawn at one equilibrium slice i.
+"""Plotly figures of a run (from reader.load_run), drawn at one equilibrium slice i or one time t.
 
 The app builds these once and then moves them through time in assets/scrub.js, which finds
 the time-dependent traces by their `meta` tag. They work the same way in a notebook:
 
     run = load_run("run.nc")
     equilibrium_figure(run, 40).show()
-    traces_figure(run, ["Ip", "P", "psi"], 40).show()
+    traces_figure(run, ["Ip", {"left": ["T"], "right": ["ne|line avg"]}], t=300.0).show()
+
+A plot is a channel key or {"left": [channels], "right": [channels]}; a channel is a key of
+run["traces"] / run["profiles"] (all its series) or "key|series name" (one series).
 """
 import re
 
@@ -73,6 +76,8 @@ def series_styles(names, theme="light"):
     for n in names:
         if n in ("limit", "-limit"):
             styles.append({"color": THEMES[theme]["muted"], "dash": "dot"})
+        elif n in ("bound", "-bound"):
+            styles.append({"color": THEMES[theme]["muted"], "dash": "dash"})
         elif n.startswith("TM"):
             styles.append({"color": tm_color, "dash": "solid"})
         elif n.startswith("TX"):
@@ -106,56 +111,123 @@ def base_layout(fig, theme="light"):
     return fig
 
 
-def stacked(n_rows, x_title, theme="light"):
-    """Rows sharing one x axis; each row gets its own legend, beside the row on the right."""
-    n_rows = max(n_rows, 1)
-    fig = make_subplots(rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.06 / n_rows ** 0.5)
+def stacked(right, x_title, theme="light"):
+    """Rows sharing one x axis, row r with a right-hand y axis when right[r]; each row's legend
+    sits beside it, at the figure's right edge so that it clears a right axis' labels."""
+    right = list(right) or [False]
+    n_rows = len(right)
+    fig = make_subplots(rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.06 / n_rows ** 0.5,
+                        specs=[[{"secondary_y": r}] for r in right])
     base_layout(fig, theme)
+    if any(right):
+        fig.update_layout(margin_r=215)
     for row in range(1, n_rows + 1):
-        suffix = "" if row == 1 else str(row)
-        top = fig.layout[f"yaxis{suffix}"].domain[1]
-        fig.update_layout({f"legend{suffix}": dict(x=1.01, y=top, xanchor="left", yanchor="top",
-                                                   font=dict(size=10, color=THEMES[theme]["muted"]), tracegroupgap=0,
-                                                   itemwidth=30, bgcolor="rgba(0,0,0,0)")})
+        top = fig.get_subplot(row, 1).yaxis.domain[1]
+        fig.update_layout({legend_name(row): dict(x=1.0, xref="container", y=top, xanchor="right", yanchor="top",
+                                                  font=dict(size=10, color=THEMES[theme]["muted"]), tracegroupgap=0,
+                                                  itemwidth=30, bgcolor="rgba(0,0,0,0)")})
     fig.update_xaxes(title_text=x_title, row=n_rows, col=1)
     return fig
+
+
+def legend_name(row):
+    return "legend" if row == 1 else f"legend{row}"
 
 
 def axis_title(entry):
     return f"{entry['label']} [{entry['unit']}]" if entry["unit"] else entry["label"]
 
 
-def traces_figure(run, keys, i, ref=None, cursor=True, theme="light"):
-    """Time traces, one row per key, with a dotted time cursor at slice i.
+def resolve(entries, plot):
+    """[(side, key, series index)] for one plot, skipping channels the run lacks."""
+    if isinstance(plot, str):
+        plot = {"left": [plot]}
+    picked = []
+    for side in ("left", "right"):
+        for channel in plot.get(side) or []:
+            key, _, name = channel.partition("|")
+            if key not in entries:
+                continue
+            for k, s in enumerate(entries[key]["series"]):
+                if (not name or s["name"] == name) and (side, key, k) not in picked:
+                    picked.append((side, key, k))
+    return picked
+
+
+def expand_plots(entries, plots):
+    """Plots with "coils:*" spread into one plot per coil family, and those showing nothing dropped."""
+    out = []
+    for plot in plots:
+        plot = {"left": [plot]} if isinstance(plot, str) else plot
+        if "coils:*" in (plot.get("left") or []) + (plot.get("right") or []):
+            out += [{"left": [k]} for k in entries if k.startswith("coils:")]
+        elif resolve(entries, plot):
+            out.append(plot)
+    return out
+
+
+def plot_styles(entries, picked, theme="light"):
+    """(styles, legend names) for one plot's series.
+
+    One group: its own scheme (series_styles). Several: the categorical colours in order, the
+    right axis dashed, and a series name prefixed with its group's label where names repeat.
+    """
+    keys = list(dict.fromkeys(key for _, key, _ in picked))
+    names = [entries[key]["series"][k]["name"] for _, key, k in picked]
+    if len(keys) == 1:
+        return series_styles(names, theme), names
+    colors = THEMES[theme]["colors"]
+    styles = [{"color": colors[n % len(colors)], "dash": "dash" if side == "right" else "solid"}
+              for n, (side, _, _) in enumerate(picked)]
+    labels = [f"{entries[key]['label']} {name}" if names.count(name) > 1 else name
+              for (_, key, _), name in zip(picked, names)]
+    return styles, labels
+
+
+def side_title(entries, keys):
+    """y-axis title for the groups on one side: "a, b [unit]", or each with its own unit."""
+    if len({entries[k]["unit"] for k in keys}) == 1:
+        return axis_title({"label": ", ".join(entries[k]["label"] for k in keys), "unit": entries[keys[0]]["unit"]})
+    return " · ".join(axis_title(entries[k]) for k in keys)
+
+
+def label_axes(fig, entries, picked, row):
+    for side in ("left", "right"):
+        keys = list(dict.fromkeys(key for sd, key, _ in picked if sd == side))
+        if keys:
+            fig.update_yaxes(title_text=side_title(entries, keys), row=row, col=1, secondary_y=side == "right")
+
+
+def traces_figure(run, plots, t, ref=None, cursor=True, theme="light"):
+    """Time traces, one row per plot, with a dotted time cursor at t.
 
     `ref` is a second run drawn faded in the same rows, for comparison. The app passes
     cursor=False and draws its own (assets/scrub.js).
     """
-    keys = [k for k in keys if k in run["traces"]]
-    fig = stacked(len(keys), "t [s]", theme)
-    for row, key in enumerate(keys, start=1):
-        entry = run["traces"][key]
-        legend = "legend" if row == 1 else f"legend{row}"
-        styles = series_styles([s["name"] for s in entry["series"]], theme)
-        for s, style in zip(entry["series"], styles):
-            fig.add_trace(go.Scatter(x=s["t"], y=s["y"], name=s["name"], legend=legend,
+    entries = run["traces"]
+    plots = expand_plots(entries, plots)
+    rows = [resolve(entries, plot) for plot in plots]
+    fig = stacked([any(side == "right" for side, _, _ in picked) for picked in rows], "t [s]", theme)
+    for row, picked in enumerate(rows, start=1):
+        styles, names = plot_styles(entries, picked, theme)
+        for (side, key, k), style, name in zip(picked, styles, names):
+            s = entries[key]["series"][k]
+            fig.add_trace(go.Scatter(x=s["t"], y=s["y"], name=name, legend=legend_name(row),
                                      mode="lines+markers" if s["tm"] else "lines",
                                      line=dict(color=style["color"], dash=style["dash"], width=1.6),
                                      marker=dict(size=5 if len(run["t"]) <= 120 else 3, color=style["color"]),
-                                     hovertemplate=f"{s['name']}: %{{y:.4g}}<extra></extra>"),
-                          row=row, col=1)
-        if ref is not None and key in ref["traces"]:
-            ref_entry = ref["traces"][key]
-            ref_styles = series_styles([s["name"] for s in ref_entry["series"]], theme)
-            for s, style in zip(ref_entry["series"], ref_styles):
-                fig.add_trace(go.Scatter(x=s["t"], y=s["y"], name=f"{s['name']} (ref)", showlegend=False,
+                                     hovertemplate=f"{name}: %{{y:.4g}}<extra></extra>"),
+                          row=row, col=1, secondary_y=side == "right")
+            ref_s = next((r for r in ref["traces"][key]["series"] if r["name"] == s["name"]), None) \
+                if ref is not None and key in ref["traces"] else None
+            if ref_s is not None:
+                fig.add_trace(go.Scatter(x=ref_s["t"], y=ref_s["y"], name=f"{name} (ref)", showlegend=False,
                                          mode="lines", opacity=REF_OPACITY,
                                          line=dict(color=style["color"], dash=style["dash"], width=1.2),
-                                         hovertemplate=f"{s['name']} (ref): %{{y:.4g}}<extra></extra>"),
-                              row=row, col=1)
-        fig.update_yaxes(title_text=axis_title(entry), row=row, col=1)
+                                         hovertemplate=f"{name} (ref): %{{y:.4g}}<extra></extra>"),
+                              row=row, col=1, secondary_y=side == "right")
+        label_axes(fig, entries, picked, row)
     if cursor:
-        t = run["t"][i]
         fig.add_shape(type="line", xref="x", yref="paper", x0=t, x1=t, y0=0, y1=1,
                       line=dict(color=THEMES[theme]["ink"], width=1, dash="dot"))
     if ref is not None:
@@ -181,52 +253,65 @@ def decimate_index(n, n_points):
     return np.linspace(0, n - 1, n_points).round().astype(int)
 
 
-def profile_range(entry, ref=None):
+def profile_range(series, log):
     """One y range over the whole pulse, so scrubbing shows evolution rather than rescaling."""
-    values = [s["y"].ravel() for s in entry["series"]]
-    if ref is not None:
-        values += [s["y"].ravel() for s in ref["series"]]
-    y = np.concatenate(values)
+    y = np.concatenate([s["y"].ravel() for s in series])
     y = y[np.isfinite(y)]
-    if entry["log"]:
+    if log:
         y = y[y > 0]
     if y.size == 0:
         return None
     lo, hi = float(y.min()), float(y.max())
-    if entry["log"]:
+    if log:
         lo, hi = np.log10(lo), np.log10(hi)
     pad = 0.05 * (hi - lo) if hi > lo else 0.5
     return [lo - pad, hi + pad]
 
 
-def profiles_figure(run, keys, i, x_coord="psiN", n_points=None, ref=None, i_ref=None, theme="light"):
-    """Profiles at slice i, one row per key, on fixed axes over the pulse.
+def nearest(times, t):
+    return int(np.argmin(np.abs(np.asarray(times) - t)))
 
-    Each trace carries meta = [key, series index, "run" or "ref"] for scrub.js.
+
+def profiles_figure(run, plots, t, x_coord="psiN", n_points=None, ref=None, theme="light"):
+    """Profiles at time t, one row per plot, on fixed axes over the pulse.
+
+    Each series is drawn at its own sample nearest t: the TokaMaker slice for TokaMaker-time
+    series, the TORAX output for full-resolution ones. Each trace carries meta = [key, series
+    index, "run" or "ref"] for scrub.js.
     """
-    keys = [k for k in keys if k in run["profiles"]]
-    fig = stacked(len(keys), "ρ_pol" if x_coord == "rho" else "ψ_N", theme)
-    for row, key in enumerate(keys, start=1):
-        entry = run["profiles"][key]
-        ref_entry = ref["profiles"].get(key) if ref is not None else None
-        legend = "legend" if row == 1 else f"legend{row}"
-        sources = [("run", entry, i, 1.0)]
-        if ref_entry is not None:
-            sources.append(("ref", ref_entry, i_ref, REF_OPACITY))
-        for source, e, idx, opacity in sources:
-            styles = series_styles([s["name"] for s in e["series"]], theme)
-            for k, (s, style) in enumerate(zip(e["series"], styles)):
+    entries = run["profiles"]
+    plots = expand_plots(entries, plots)
+    rows = [resolve(entries, plot) for plot in plots]
+    fig = stacked([any(side == "right" for side, _, _ in picked) for picked in rows],
+                  "ρ_pol" if x_coord == "rho" else "ψ_N", theme)
+    for row, picked in enumerate(rows, start=1):
+        styles, names = plot_styles(entries, picked, theme)
+        on_axis = {"left": [], "right": []}
+        for (side, key, k), style, name in zip(picked, styles, names):
+            sources = [("run", k, entries[key]["series"][k], 1.0)]
+            if ref is not None and key in ref["profiles"]:
+                ref_series = ref["profiles"][key]["series"]
+                kr = next((n for n, r in enumerate(ref_series) if r["name"] == entries[key]["series"][k]["name"]), None)
+                if kr is not None:
+                    sources.append(("ref", kr, ref_series[kr], REF_OPACITY))
+            for source, ks, s, opacity in sources:
+                on_axis[side].append(s)
                 cut = decimate_index(len(s["psiN"]), n_points)
-                name = s["name"] if source == "run" else f"{s['name']} (ref)"
-                fig.add_trace(go.Scatter(x=profile_x(s["psiN"][cut], x_coord), y=s["y"][idx, cut], name=name,
-                                         meta=[key, k, source], legend=legend, mode="lines", opacity=opacity,
-                                         showlegend=source == "run",
+                label = name if source == "run" else f"{name} (ref)"
+                fig.add_trace(go.Scatter(x=profile_x(s["psiN"][cut], x_coord), y=s["y"][nearest(s["t"], t), cut],
+                                         name=label, meta=[key, ks, source], legend=legend_name(row), mode="lines",
+                                         opacity=opacity, showlegend=source == "run",
                                          line=dict(color=style["color"], dash=style["dash"],
                                                    width=1.8 if source == "run" else 1.2),
-                                         hovertemplate=f"{name}: %{{y:.4g}}<extra></extra>"),
-                              row=row, col=1)
-        fig.update_yaxes(title_text=axis_title(entry), type="log" if entry["log"] else "linear",
-                         range=profile_range(entry, ref_entry), row=row, col=1)
+                                         hovertemplate=f"{label}: %{{y:.4g}}<extra></extra>"),
+                              row=row, col=1, secondary_y=side == "right")
+        for side in ("left", "right"):
+            keys = list(dict.fromkeys(key for sd, key, _ in picked if sd == side))
+            if keys:
+                # Log only when every group on this side wants it
+                log = all(entries[key]["log"] for key in keys)
+                fig.update_yaxes(title_text=side_title(entries, keys), type="log" if log else "linear",
+                                 range=profile_range(on_axis[side], log), row=row, col=1, secondary_y=side == "right")
     if ref is not None:
         add_ref_note(fig, ref, theme)
     fig.update_xaxes(range=[0, 1])
@@ -352,7 +437,7 @@ def equilibrium_figure(run, i, fill=None, layers=("contours", "lcfs", "coils", "
     return fig
 
 
-def evolution_figure(run, key, series, i, x_coord="psiN", n_points=200, cursor=True, theme="light"):
+def evolution_figure(run, key, series, t, x_coord="psiN", n_points=200, cursor=True, theme="light"):
     """One profile over the whole pulse: a time-by-radius map with a time cursor."""
     s = run["profiles"][key]["series"][series]
     entry = run["profiles"][key]
@@ -361,13 +446,12 @@ def evolution_figure(run, key, series, i, x_coord="psiN", n_points=200, cursor=T
     if entry["log"]:
         with np.errstate(divide="ignore", invalid="ignore"):
             z = np.log10(np.where(z > 0, z, np.nan))
-    fig = go.Figure(go.Heatmap(x=run["t"], y=profile_x(s["psiN"][cut], x_coord), z=z, colorscale=THEMES[theme]["sequential"],
+    fig = go.Figure(go.Heatmap(x=s["t"], y=profile_x(s["psiN"][cut], x_coord), z=z, colorscale=THEMES[theme]["sequential"],
                                colorbar=dict(title=("log₁₀ " if entry["log"] else "") + axis_title(entry),
                                              thickness=10),
                                hovertemplate="t = %{x:.2f} s<br>%{y:.3f}<br>%{z:.4g}<extra></extra>"))
     base_layout(fig, theme)
     if cursor:
-        t = run["t"][i]
         fig.add_shape(type="line", xref="x", yref="paper", x0=t, x1=t, y0=0, y1=1,
                       line=dict(color=THEMES[theme]["red"], width=1.5))
     fig.update_layout(margin=dict(l=64, r=20, t=30, b=44), uirevision=f"evo:{key}",
@@ -377,20 +461,20 @@ def evolution_figure(run, key, series, i, x_coord="psiN", n_points=200, cursor=T
 
 
 def profile_snapshots_figure(run, key, series, x_coord="psiN", n_times=10, theme="light"):
-    """One profile at n_times slices spread over the pulse; the later, the further from the background."""
+    """One profile at n_times samples spread over the pulse; the later, the further from the background."""
     s = run["profiles"][key]["series"][series]
     entry = run["profiles"][key]
-    # Evenly spaced in time, not in slice index: slices bunch up in ramp-up and ramp-down.
+    # Evenly spaced in time, not in sample index: slices bunch up in ramp-up and ramp-down.
     ok = np.flatnonzero(np.isfinite(s["y"]).any(axis=1))
-    targets = np.linspace(run["t"][ok[0]], run["t"][ok[-1]], min(n_times, len(ok)))
-    picks = np.unique([ok[np.argmin(np.abs(run["t"][ok] - tt))] for tt in targets])
+    targets = np.linspace(s["t"][ok[0]], s["t"][ok[-1]], min(n_times, len(ok)))
+    picks = np.unique([ok[np.argmin(np.abs(s["t"][ok] - tt))] for tt in targets])
     ordinal = THEMES[theme]["ordinal"]
     fig = go.Figure()
     for n, k in enumerate(picks):
         color = ordinal[round(n * (len(ordinal) - 1) / max(len(picks) - 1, 1))]
-        fig.add_trace(go.Scatter(x=profile_x(s["psiN"], x_coord), y=s["y"][k], mode="lines", name=f"{run['t'][k]:.1f} s",
+        fig.add_trace(go.Scatter(x=profile_x(s["psiN"], x_coord), y=s["y"][k], mode="lines", name=f"{s['t'][k]:.1f} s",
                                  line=dict(color=color, width=1.6),
-                                 hovertemplate=f"t = {run['t'][k]:.2f} s: %{{y:.4g}}<extra></extra>"))
+                                 hovertemplate=f"t = {s['t'][k]:.2f} s: %{{y:.4g}}<extra></extra>"))
     base_layout(fig, theme)
     fig.update_layout(margin=dict(l=64, r=110, t=30, b=44), legend=dict(font=dict(size=10, color=THEMES[theme]["muted"])),
                       title=dict(text=f"{entry['label']} — {s['name']} at {len(picks)} times", x=0.01, font_size=13),
@@ -439,7 +523,7 @@ def lcfs_evolution_figure(run, i, n_outline=200, max_outlines=60, theme="light")
 
 
 def coil_bars_figure(run, i, theme="light"):
-    """Coil currents at slice i, one bar per coil, with the design limits when the file has them."""
+    """Coil currents at slice i, one bar per coil, with the configured limits when the file has them."""
     coils = run["coils"]
     clim = float(np.nanmax(np.abs(coils["current"])))
     v = coils["current"][:, i]
@@ -447,15 +531,16 @@ def coil_bars_figure(run, i, theme="light"):
     fig = go.Figure(go.Bar(x=coils["names"], y=v, meta="coilbars", marker_color=[coil_color(c, clim, theme) for c in v],
                            marker_line=dict(color=th["ink"], width=0.5),
                            hovertemplate="%{x}: %{y:.3f} " + coils["unit"] + "<extra></extra>"))
-    if coils["limit"] is not None:
-        for sign in (1, -1):
-            fig.add_trace(go.Scatter(x=coils["names"], y=sign * coils["limit"], mode="markers",
+    has_limits = coils["limit_hi"] is not None
+    if has_limits:
+        for limit in (coils["limit_lo"], coils["limit_hi"]):
+            fig.add_trace(go.Scatter(x=coils["names"], y=limit, mode="markers",
                                      marker=dict(symbol="line-ew", size=18, line=dict(width=2, color=th["muted"])),
-                                     hovertemplate="%{x} current_limit_max: %{y:.3f}<extra></extra>", showlegend=False))
+                                     hovertemplate="%{x} limit: %{y:.3f}<extra></extra>", showlegend=False))
     base_layout(fig, theme)
-    span = clim if coils["limit"] is None else max(clim, float(np.nanmax(coils["limit"])))
+    span = clim if not has_limits else max(clim, float(np.nanmax(np.abs([coils["limit_lo"], coils["limit_hi"]]))))
     fig.update_layout(showlegend=False, margin=dict(l=64, r=20, t=30, b=44), uirevision="coilbars",
-                      title=dict(text="Coil currents at t" + (" (ticks: current_limit_max in file)" if coils["limit"] is not None else ""),
+                      title=dict(text="Coil currents at t" + (" (ticks: configured limits)" if has_limits else ""),
                                  x=0.01, font_size=13),
                       yaxis=dict(title=coils["unit"], range=[-1.08 * span, 1.08 * span]))
     return fig

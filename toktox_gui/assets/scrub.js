@@ -2,9 +2,13 @@
 // (app.py:browser_payload), so a new slice only re-slices arrays that are in memory; Python is
 // asked for nothing. Figures arrive from Python as "bases" and every time-dependent trace in
 // them carries a `meta` tag naming what it shows.
+//
+// The slider value p indexes the play timeline run.tp (every equilibrium slice and every
+// full-resolution TORAX profile time); the equilibrium drawn is the slice nearest tp[p], and each
+// profile series is drawn at its own sample nearest tp[p].
 
 const DECODED = new Map();  // payload uid -> decoded Float32Arrays, a few kept
-const NOW = {i: 0, nt: 1, t: [0]};  // last slice drawn, for the keyboard and shift-hover handlers
+const NOW = {p: 0, run: null};  // last play index drawn and its run, for the keyboard and shift-hover handlers
 
 function f32(s) {
     const bin = atob(s);
@@ -40,11 +44,22 @@ function decodeRun(p) {
     });
 }
 
+function stepSlice(run, p, dir) {
+    // Play index of the next (dir = 1) or previous (dir = -1) equilibrium slice from play index p.
+    const t = run.tp[p];
+    if (dir > 0) {
+        for (let k = 0; k < run.nt; k++) if (run.t[k] > t + 1e-9) return run.p_tm[k];
+        return run.p_tm[run.nt - 1];
+    }
+    for (let k = run.nt - 1; k >= 0; k--) if (run.t[k] < t - 1e-9) return run.p_tm[k];
+    return run.p_tm[0];
+}
+
 function decodeProfiles(p) {
     return cached(p.uid, () => {
         const d = {run: {}, ref: {}};
         for (const source of ["run", "ref"]) {
-            for (const [key, series] of Object.entries(p[source])) d[source][key] = series.map(s => ({n: s.n, y: f32(s.y)}));
+            for (const [key, series] of Object.entries(p[source])) d[source][key] = series.map(s => ({n: s.n, t: s.t, y: f32(s.y)}));
         }
         return d;
     });
@@ -137,29 +152,30 @@ function hook(id) {
     gd._ttHooked = true;
     gd.on("plotly_hover", ev => {
         if (!ev.event || !ev.event.shiftKey || !ev.points.length) return;
-        const k = nearest(NOW.t, ev.points[0].x);
-        if (k !== NOW.i) window.dash_clientside.set_props("tidx", {value: k});
+        if (!NOW.run) return;
+        const k = nearest(NOW.run.tp, ev.points[0].x);
+        if (k !== NOW.p) window.dash_clientside.set_props("tidx", {value: k});
     });
 }
 
 document.addEventListener("keydown", ev => {
     const tag = (ev.target.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || ev.metaKey || ev.ctrlKey) return;
-    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-    const k = Math.min(NOW.nt - 1, Math.max(0, NOW.i + (ev.key === "ArrowRight" ? 1 : -1)));
-    window.dash_clientside.set_props("tidx", {value: k});
+    if ((ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") || !NOW.run) return;
+    window.dash_clientside.set_props("tidx", {value: stepSlice(NOW.run, NOW.p, ev.key === "ArrowRight" ? 1 : -1)});
     ev.preventDefault();
 });
 
 window.dash_clientside = Object.assign({}, window.dash_clientside, {
     toktox: {
-        scrub: function (i, tab, layers, fill, run, ref, profData, fillData, eqBase, trBase, prBase, evoBase, lcfsBase, cbBase, ctBase) {
+        scrub: function (p, tab, layers, fill, run, ref, profData, fillData, eqBase, trBase, prBase, evoBase, lcfsBase, cbBase, ctBase) {
             const nu = window.dash_clientside.no_update;
             const out = [nu, nu, nu, nu, nu, nu, nu];
             if (!run) return [...out, "Open a toktox IMAS .nc file to begin."];
-            i = Math.min(i || 0, run.nt - 1);
-            const t = run.t[i];
-            Object.assign(NOW, {i: i, nt: run.nt, t: run.t});
+            p = Math.min(p || 0, run.tp.length - 1);
+            const t = run.tp[p];
+            const i = nearest(run.t, t);  // equilibrium slice shown
+            Object.assign(NOW, {p: p, run: run});
             const d = decodeRun(run);
             const dr = ref ? decodeRun(ref) : null;
             const iRef = ref ? nearest(ref.t, t) : null;
@@ -205,7 +221,9 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
                     }
                     return tr;
                 });
-                const title = `t = ${t.toFixed(2)} s` + (run.failed[i] ? "  ·  G-S solve failed" : "") +
+                const title = `t = ${t.toFixed(2)} s` +
+                              (Math.abs(run.t[i] - t) > 1e-9 ? `  ·  equilibrium at ${run.t[i].toFixed(2)} s` : "") +
+                              (run.failed[i] ? "  ·  G-S solve failed" : "") +
                               (ref ? `   (ref at ${ref.t[iRef].toFixed(2)} s)` : "");
                 out[0] = {...eqBase, data: data, layout: {...eqBase.layout, title: {...eqBase.layout.title, text: title}}};
                 out[1] = moveCursor("traces", trBase, t, DRAWN);
@@ -215,7 +233,7 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
                         const [key, k, source] = tr.meta;
                         const s = (dp[source][key] || [])[k];
                         if (!s) return tr;
-                        return {...tr, y: slice(s.y, source === "ref" ? iRef : i, s.n)};
+                        return {...tr, y: slice(s.y, nearest(s.t, t), s.n)};
                     })};
                 }
                 hook("traces");
@@ -237,25 +255,27 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
                 hook("coil-traces");
             }
 
-            const parts = [`t = ${t.toFixed(2)} s`, `slice ${i}/${run.nt - 1}`];
-            for (const s of run.status) parts.push(`${s.label} ${fmt(s.v[i], s.digits)}${s.unit ? " " + s.unit : ""}`);
+            const parts = [`t = ${t.toFixed(2)} s`, `equilibrium ${i}/${run.nt - 1} at ${run.t[i].toFixed(2)} s`];
+            for (const s of run.status) parts.push(`${s.label} ${fmt(s.v[p], s.digits)}${s.unit ? " " + s.unit : ""}`);
             let status = parts.join("   ");
             if (run.failed[i]) status += "   ⚠ G-S SOLVE FAILED";
             return [...out, status];
         },
 
-        step: function (nTick, click, coilClick, evoClick, nPrev, nNext, i, run) {
+        step: function (nTick, click, coilClick, evoClick, nPrev, nNext, p, run, speed) {
             if (!run) return window.dash_clientside.no_update;
             const trig = (window.dash_clientside.callback_context.triggered[0] || {}).prop_id || "";
-            i = i || 0;
+            p = p || 0;
             if (trig.endsWith(".clickData")) {
+                // A click lands on the nearest equilibrium slice
                 const c = trig.startsWith("traces") ? click : trig.startsWith("coil-traces") ? coilClick : evoClick;
                 if (!c || !c.points.length) return window.dash_clientside.no_update;
-                return nearest(run.t, c.points[0].x);
+                return run.p_tm[nearest(run.t, c.points[0].x)];
             }
-            if (trig.startsWith("prev")) return Math.max(0, i - 1);
-            if (trig.startsWith("next")) return Math.min(run.nt - 1, i + 1);
-            if (trig.startsWith("tick")) return (i + 1) % run.nt;
+            if (trig.startsWith("prev")) return stepSlice(run, p, -1);
+            if (trig.startsWith("next")) return stepSlice(run, p, 1);
+            // 1x plays the whole timeline in about 300 frames (30 s at the 100 ms tick)
+            if (trig.startsWith("tick")) return (p + Math.max(1, Math.round((speed || 1) * run.tp.length / 300))) % run.tp.length;
             return window.dash_clientside.no_update;
         },
 

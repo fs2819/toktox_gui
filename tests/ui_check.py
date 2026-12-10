@@ -45,7 +45,30 @@ with sync_playwright() as p:
     box = page.locator("#traces .nsewdrag").first.bounding_box()
     page.mouse.click(box["x"] + box["width"] * 0.66, box["y"] + box["height"] * 0.5)
     page.wait_for_timeout(1200)
-    print("after click:", page.inner_text("#status")[:60])
+    status = page.inner_text("#status")
+    print("after click:", status[:70])
+    t_shown, t_eq = status.split(" s")[0].split("= ")[1], status.split(" at ")[1].split(" s")[0]
+    print("click snapped to an equilibrium:", t_shown == t_eq)
+
+    # Play for a while: on a file with full-resolution TORAX profiles it stops between equilibria
+    page.click("#play")
+    page.wait_for_timeout(2500)
+    page.click("#play")
+    page.wait_for_timeout(500)
+    print("after play:", page.inner_text("#status")[:70])
+
+    # Plot editor: add a plot, remove it again
+    editor = page.locator("#page-pulse details.tt-editor").first
+    editor.locator("summary").click()
+    n_rows = editor.locator(".tt-editor-row").count()
+    editor.locator("text=+ plot").click()
+    page.wait_for_timeout(800)
+    added = editor.locator(".tt-editor-row").count()
+    page.screenshot(path=SHOTS / "plot_editor.png")
+    editor.locator(".tt-editor-row").last.locator("button[title='remove this plot']").click()
+    page.wait_for_timeout(800)
+    print(f"editor rows: {n_rows} -> {added} -> {editor.locator('.tt-editor-row').count()}")
+    editor.locator("summary").click()
     page.click("text=LCFS history")
     page.click("text=j_φ")
     page.wait_for_timeout(2500)
